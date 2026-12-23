@@ -1,4 +1,4 @@
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {
   getAccountsDbConnection,
   resetAccountsDbConnection,
@@ -157,7 +157,12 @@ const assertCreditLimitAllowsTransaction = ({
 };
 
 // Initialize transactions table
+let isTransactionsDbInitialized = false;
+
 export const initTransactionsDatabase = () => {
+  if (isTransactionsDbInitialized) {
+    return;
+  }
   try {
     const db = getDB();
 
@@ -281,6 +286,7 @@ export const initTransactionsDatabase = () => {
       // Ignore renormalization errors
     }
 
+    isTransactionsDbInitialized = true;
     console.log('Transactions database initialized successfully');
   } catch (error) {
     console.error('Failed to initialize transactions database:', error);
@@ -372,7 +378,7 @@ export const createTransaction = async (
     // Update account balance
     await updateAccountBalance(accountId);
 
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true, insertId: result.insertId};
   } catch (error) {
     console.error('Failed to create transaction:', error);
@@ -546,7 +552,7 @@ export const deleteTransaction = async (
     await updateAccountBalance(accountId);
 
     console.log('Transaction deleted successfully');
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to delete transaction:', error);
@@ -560,7 +566,7 @@ export const deleteTransactionsByAccount = async (accountId) => {
     const db = getDB();
     db.execute('DELETE FROM transactions WHERE account_id = ?', [accountId]);
     console.log('Transactions deleted for account:', accountId);
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to delete account transactions:', error);
@@ -609,7 +615,7 @@ export const updateTransactionAmount = async (
     await updateAccountBalance(accountId);
 
     console.log('Transaction amount updated:', transactionId);
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to update transaction amount:', error);
@@ -627,7 +633,7 @@ export const updateTransactionRemark = async (transactionId, remark) => {
     ]);
 
     console.log('Transaction remark updated:', transactionId);
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to update transaction remark:', error);
@@ -661,6 +667,7 @@ export const getTransactionCount = (accountId) => {
 };
 
 export const resetTransactionsDatabaseConnection = () => {
+  isTransactionsDbInitialized = false;
   resetAccountsDbConnection();
 };
 
@@ -900,7 +907,7 @@ export const deleteTransactionsByOffSessionId = async offSessionId => {
         affectedAccountIds,
       });
     }
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true, deletedCount, affectedAccountIds};
   } catch (error) {
     console.error('Failed to delete OFF session transactions:', error);

@@ -1,4 +1,5 @@
 import React, {useState, useCallback} from 'react';
+import {TabSwipeExclusion} from '../components/TabSwipeSurface';
 import {
   View,
   Text,
@@ -609,6 +610,7 @@ const DashboardScreen = ({navigation}) => {
           />
         </Card>
       ) : (
+        <TabSwipeExclusion>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -646,6 +648,7 @@ const DashboardScreen = ({navigation}) => {
             );
           })}
         </ScrollView>
+        </TabSwipeExclusion>
       )}
 
       <RecentTransactionsPreview

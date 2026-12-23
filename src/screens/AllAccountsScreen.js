@@ -190,7 +190,12 @@ const AllAccountsScreen = ({navigation, route}) => {
   const fabAnim = useRef(new Animated.Value(0)).current;
   const bottomInsetWithFallback =
     insets.bottom > 0 ? insets.bottom : Platform.OS === 'android' ? 18 : 0;
-  const fabBottomOffset = spacing.lg + bottomInsetWithFallback;
+  // On Android, the tab navigator already reserves the system and tab-bar insets.
+  // Use the free strip above its tab bar so the FAB does not cover the last row.
+  const fabBottomOffset =
+    Platform.OS === 'android'
+      ? spacing.sm
+      : spacing.lg + bottomInsetWithFallback;
   const fabActionsBottomOffset = fabBottomOffset + 64;
 
   const focusRenameInput = useCallback(() => {

@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import {getCachedUser} from './chatDatabase';
 import {getContactName} from './ledgerDatabase';
 import {ensureLedgerDatabaseReady} from './dbLifecycleManager';
+import {readLedgerContacts as readStoredLedgerContacts} from './ledgerContactStore';
 import {
   INSTALL_STATE_INSTALLED,
   INSTALL_STATE_UNINSTALLED,
@@ -12,16 +13,13 @@ import {
   mergeInstallState,
 } from './ledgerChatIdentityService';
 
-const LEDGER_CONTACTS_KEY = 'ledgerContacts';
 const LEDGER_CHAT_CACHE_PREFIX = 'ledgerChatCache:';
 
 const normalizeText = value => String(value || '').trim();
 
 const readLedgerContacts = async () => {
   try {
-    const raw = await AsyncStorage.getItem(LEDGER_CONTACTS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return await readStoredLedgerContacts();
   } catch {
     return [];
   }

@@ -1,5 +1,12 @@
 # QUICK_INDEX
 
+## Identity, phone numbers, contacts, server data — plan + hand-over — 2026-10-16 (in progress)
+- **Read `src/docs/app.md` first** for any work on login/profile, phone ownership, Ledger contacts/Add Contact, restore repair, user search, or server delivery of chat/ledger.
+- Owner rule: a user is their account (Google email → `firebaseUid` + username); a phone number is only for finding people.
+- Done locally (fix42, fix43; **not deployed, not committed**): proofs in `__tests__/proof/`, read-only audits in `backend/scripts/audit/`, app sends `appVersion`, `/auth/complete-setup` requires token, `/users/search` exact username/email without email/phone.
+- Waiting for owner answers before Phase 1: see `app.md` §11.
+- Backup/restore safety is a separate track: `src/docs/backup.md`.
+
 ## Login opens the app; profile setup never forced — 2026-10-13 (owner: "sab sahi hai")
 Goal: after login the app opens directly (as if "Set Up Later" was pressed). The profile screen and everything around it stay as they were.
 - **Single rule:** `src/services/startupCoordinator.js` → `POST_LOGIN_ROUTE = 'Home'`; `getResolvedStartupRequiredRoute()` returns it.

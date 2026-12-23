@@ -2,6 +2,8 @@ import auth from '@react-native-firebase/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {AppState} from 'react-native';
 import {deliveryFetch, deliveryRetryDelay} from './deliveryTransport';
+import {getAuthToken} from '../utils/tokenManager';
+import {guessMimeTypeFromPath, uploadMediaBlob} from './mediaStorageService';
 
 const API_URL = 'https://account-android-app-backend.vercel.app/api';
 const LEDGER_SYNC_QUEUE_KEY = 'ledgerSyncQueue:v1';
@@ -50,7 +52,14 @@ const scheduleRetry = async () => {
   const queue = await readQueue();
   const mine = queue.filter(item => item.sourceUserId === uid);
   if (!mine.length || retryTimer) return;
-  const nextAt = Math.min(...mine.map(item => Number(item.nextRetryAt || 0)));
+  const nextAt = Math.min(
+    ...mine.map(item => {
+      const storedNextAt = Number(item.nextRetryAt || 0);
+      if (storedNextAt > 0) return storedNextAt;
+      const retries = Number(item.retryCount || 0);
+      return retries > 0 ? Date.now() + deliveryRetryDelay(retries - 1) : 0;
+    }),
+  );
   retryTimer = setTimeout(() => {
     retryTimer = null;
     if (AppState.currentState === 'active') {
@@ -84,7 +93,8 @@ export const enqueueLedgerEvent = async event => {
 const postLedgerEvent = async event => {
   const user = auth().currentUser;
   if (!user || user.uid !== event.sourceUserId) throw new Error('Ledger delivery session mismatch');
-  const token = await user.getIdToken();
+  const token = await getAuthToken();
+  if (!token) throw new Error('Auth token unavailable');
   if (auth().currentUser?.uid !== user.uid) throw new Error('Session changed');
   const {response, body} = await deliveryFetch(`${API_URL}/ledger/sync`, {
     method: 'POST',
@@ -93,7 +103,9 @@ const postLedgerEvent = async event => {
   });
   if (auth().currentUser?.uid !== user.uid) throw new Error('Session changed');
   if (!response.ok || body?.success !== true) {
-    throw new Error(body?.error || body?.message || `HTTP ${response.status}`);
+    const err = new Error(body?.error || body?.message || `HTTP ${response.status}`);
+    err.status = response.status;
+    throw err;
   }
   // Legacy backend delivered means FCM accepted, not receiver acknowledgement.
   // In particular, queued=true is NOT a durable handoff on that backend.
@@ -111,19 +123,56 @@ const deliverQueuedEvent = item => {
         await mutateQueue(queue => ({next: queue.filter(entry => queueKey(entry) !== key)}));
         return {ok: false, sent: false, delivered: false, queued: false, skipped: true, reason: 'sync_disabled'};
       }
-      const result = await postLedgerEvent(current);
+      let eventToSend = current;
+      if (current.imageUri && !current.mediaId) {
+        const mediaId = `ledger_img_${current.sourceUserId}_${current.originTxnId}`;
+        const mimeType = guessMimeTypeFromPath(current.imageUri, 'image/jpeg');
+        await uploadMediaBlob({
+          mediaId,
+          storedPath: current.imageUri,
+          receiverId: current.peerUserId,
+          mimeType,
+        });
+        eventToSend = {...current, mediaId, mediaMimeType: mimeType};
+        // Persist uploaded mediaId back to queue so retries never re-upload the image.
+        await mutateQueue(queue => ({
+          next: queue.map(entry =>
+            queueKey(entry) !== key ? entry : {...entry, mediaId, mediaMimeType: mimeType},
+          ),
+        }));
+      }
+      const result = await postLedgerEvent(eventToSend);
       if (result.delivered) {
         await mutateQueue(queue => ({next: queue.filter(entry => queueKey(entry) !== key)}));
         return {ok: true, sent: true, queued: false, ...result};
       }
       throw new Error('Backend has not handed ledger event to FCM');
-    } catch (error) {
-      await mutateQueue(queue => ({next: queue.map(entry => queueKey(entry) !== key ? entry : {
-        ...entry, retryCount: Number(entry.retryCount || 0) + 1,
-        nextRetryAt: Date.now() + deliveryRetryDelay(entry.retryCount),
-        lastError: String(error?.message || error),
-      })}));
-      return {ok: false, sent: false, delivered: false, queued: true, enqueued: true, error: String(error?.message || error)};
+    } catch (err) {
+      const errStatus = Number(err?.status || 0);
+      const errMessage = String(err?.message || err || 'Ledger sync failed');
+      const isPermanent =
+        errStatus === 400 ||
+        errStatus === 404 ||
+        errMessage.includes('Local media file missing');
+      const MAX_LEDGER_SYNC_RETRIES = 12;
+      await mutateQueue(queue => ({
+        next: queue
+          .map(entry => {
+            if (queueKey(entry) !== key) return entry;
+            const nextRetries = Number(entry.retryCount || 0) + 1;
+            if (isPermanent || nextRetries >= MAX_LEDGER_SYNC_RETRIES) {
+              return null;
+            }
+            return {
+              ...entry,
+              retryCount: nextRetries,
+              nextRetryAt: Date.now() + deliveryRetryDelay(entry.retryCount),
+              lastError: errMessage,
+            };
+          })
+          .filter(Boolean),
+      }));
+      return {ok: false, sent: false, delivered: false, queued: !isPermanent, enqueued: !isPermanent, error: errMessage};
     } finally {
       activeSends.delete(key);
       void scheduleRetry().catch(error => console.error('Ledger retry scheduling failed:', error));
@@ -192,7 +241,8 @@ const normalizeEditHistoryPayload = value => {
     .filter(item => Number.isFinite(item) && item >= 0);
 };
 
-export const buildLedgerCreateEvent = params => {
+const buildLedgerEvent = (op, params) => {
+  const normalizedOp = op === 'delete' || op === 'update' ? op : 'create';
   const sourceUserId = String(params?.sourceUserId || '');
   const peerUserId = String(params?.peerUserId || '');
   const rawOriginTxnId = String(params?.originTxnId || '');
@@ -204,9 +254,15 @@ export const buildLedgerCreateEvent = params => {
   const type = params?.type === 'get' ? 'get' : 'paid';
   const editHistory = normalizeEditHistoryPayload(params?.editHistory);
   const editHistoryJson = editHistory.length > 0 ? JSON.stringify(editHistory) : '';
+  const defaultIdempotencyKey =
+    normalizedOp === 'create'
+      ? `ledger:${sourceUserId}:${originTxnId}:create`
+      : `ledger:${sourceUserId}:${originTxnId}:${normalizedOp}:${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 8)}`;
 
   return {
-    op: 'create',
+    op: normalizedOp,
     originTxnId,
     sourceUserId,
     peerUserId,
@@ -219,7 +275,14 @@ export const buildLedgerCreateEvent = params => {
     editHistoryJson,
     timestamp: Number(params?.timestamp || Date.now()),
     version: 1,
-    idempotencyKey: `ledger:${sourceUserId}:${originTxnId}:create`,
+    idempotencyKey: String(params?.idempotencyKey || defaultIdempotencyKey),
+    imageUri: String(params?.imageUri || ''),
+    mediaId: String(params?.mediaId || ''),
+    mediaMimeType: String(params?.mediaMimeType || ''),
   };
 };
+
+export const buildLedgerCreateEvent = params => buildLedgerEvent('create', params);
+export const buildLedgerUpdateEvent = params => buildLedgerEvent('update', params);
+export const buildLedgerDeleteEvent = params => buildLedgerEvent('delete', params);
 

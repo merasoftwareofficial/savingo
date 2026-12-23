@@ -2,8 +2,15 @@ import {useCallback, useEffect, useRef} from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {getAuth, onAuthStateChanged} from '@react-native-firebase/auth';
 import {batchSearchUsers} from '../services/userProfileService';
-import {createConversation, getCachedUser, cacheUserData, getMessageById} from '../services/chatDatabase';
+import {
+  createConversation,
+  getCachedUser,
+  cacheUserData,
+  getMessageById,
+} from '../services/chatDatabase';
+import {guessMimeTypeFromPath} from '../services/mediaStorageService';
 import {sendMessageToUser} from '../services/messagingService';
+import {updateLedgerContact} from '../services/ledgerContactStore';
 import {getPendingComposerSends, acknowledgeComposerSend, isComposerSendPending} from '../services/chatComposerHandoff';
 import {upsertChatTimelineMessage} from '../services/chatTimelineUpdates';
 import {
@@ -14,6 +21,7 @@ import {
   normalizeInstallState,
   INSTALL_STATE_INSTALLED,
   INSTALL_STATE_UNINSTALLED,
+  INSTALL_STATE_UNKNOWN,
 } from '../services/ledgerChatIdentityService';
 import {
   normalizePhoneForLookup as normalizePhoneForRecognition,
@@ -43,6 +51,9 @@ const logLedgerIdentityDiag = (stage, payload = {}) => {
   console.log(`[LEDGER_IDENTITY_DIAG][${stage}]`, payload);
 };
 
+const INSTALLED_IDENTITY_TTL_MS = 6 * 60 * 60 * 1000;
+const UNINSTALLED_IDENTITY_TTL_MS = 30 * 60 * 1000;
+
 const useLedgerChatController = ({
   contact,
   routeInitialConversationId,
@@ -66,8 +77,23 @@ const useLedgerChatController = ({
   perfLog,
   emitContactUpdate,
   persistDraftContactOnce,
+  onCanonicalContactUpgrade,
 }) => {
-  const peerUserIdRef = useRef('');
+  const peerUserIdRef = useRef(derivePeerUserId(contact));
+  const mapContactPromiseRef = useRef(null);
+  const mapRequestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    peerUserIdRef.current = derivePeerUserId(contact);
+  }, [contact]);
   const activeComposerSendsRef = useRef(new Set());
   const composerCallbacksRef = useRef(null);
 
@@ -182,7 +208,13 @@ const useLedgerChatController = ({
       return;
     }
     try {
-      await AsyncStorage.setItem(cacheKey, JSON.stringify(payload));
+      await AsyncStorage.setItem(
+        cacheKey,
+        JSON.stringify({
+          ...payload,
+          verifiedAt: Number(payload?.verifiedAt) || Date.now(),
+        }),
+      );
     } catch (error) {
       console.error('Failed to save chat cache:', error);
     }
@@ -221,20 +253,26 @@ const useLedgerChatController = ({
   }, [contact]);
 
   const getContactLookupPhones = useCallback(() => {
-    const phoneNumber = getContactPhone();
-    const normalizedPhone = normalizePhoneNumber(phoneNumber);
-    const normalizedByRecognition = normalizePhoneForRecognition(phoneNumber);
-    const candidates = [
-      phoneNumber,
-      normalizedPhone,
-      normalizedByRecognition,
-      normalizedPhone ? `+91${normalizedPhone}` : '',
-      normalizedByRecognition ? `+91${normalizedByRecognition}` : '',
-    ]
-      .map(value => String(value || '').trim())
-      .filter(Boolean);
-    return [...new Set(candidates)];
-  }, [getContactPhone, normalizePhoneNumber]);
+    const rawPhones = Array.isArray(contact?.phoneNumbers)
+      ? contact.phoneNumbers.map(item => String(item?.number || item || '').trim()).filter(Boolean)
+      : [];
+    const fallbackPhone = getContactPhone();
+    if (!rawPhones.length && fallbackPhone && fallbackPhone !== 'No phone number') {
+      rawPhones.push(fallbackPhone);
+    }
+    const candidates = [];
+    rawPhones.forEach(raw => {
+      const normalizedPhone = normalizePhoneNumber(raw);
+      const normalizedByRecognition = normalizePhoneForRecognition(raw);
+      const hasForeignPrefix = raw.startsWith('+') && !raw.startsWith('+91');
+      candidates.push(raw, normalizedPhone, normalizedByRecognition);
+      if (!hasForeignPrefix) {
+        if (normalizedPhone) candidates.push(`+91${normalizedPhone}`);
+        if (normalizedByRecognition) candidates.push(`+91${normalizedByRecognition}`);
+      }
+    });
+    return [...new Set(candidates.map(v => String(v || '').trim()).filter(Boolean))];
+  }, [contact?.phoneNumbers, getContactPhone, normalizePhoneNumber]);
 
   const buildHydratedIdentityState = useCallback(() => {
     const cachedIdentity = readContactIdentityCache
@@ -317,8 +355,14 @@ const useLedgerChatController = ({
     }
 
     const nextIdentityState = buildHydratedIdentityState();
-    setAppUser(nextIdentityState.appUser || null);
-    setIsAppUser(nextIdentityState.isAppUser);
+    if (nextIdentityState.appUser) {
+      setAppUser(nextIdentityState.appUser);
+    } else if (nextIdentityState.isAppUser === false) {
+      setAppUser(null);
+    }
+    if (nextIdentityState.isAppUser !== null) {
+      setIsAppUser(nextIdentityState.isAppUser);
+    }
   }, [
     buildHydratedIdentityState,
     contactRecordId,
@@ -332,15 +376,21 @@ const useLedgerChatController = ({
     }
 
     const preferredConversationId = String(routeInitialConversationId || '').trim();
+    const resolvedSelfUid = String(currentUserId || getAuth().currentUser?.uid || '').trim();
+    const resolvedPeerUid = String(derivePeerUserId(contact) || '').trim();
+    const deterministicConversationId =
+      resolvedSelfUid && resolvedPeerUid && resolvedSelfUid !== resolvedPeerUid
+        ? [resolvedSelfUid, resolvedPeerUid].sort().join('_')
+        : '';
+    const nextConversationId = preferredConversationId || deterministicConversationId || null;
     setConversationId(prev => {
       const previousConversationId = String(prev || '').trim();
-      const nextConversationId = preferredConversationId || null;
       if (previousConversationId === String(nextConversationId || '').trim()) {
         return prev;
       }
       return nextConversationId;
     });
-  }, [contactRecordId, routeInitialConversationId, setConversationId]);
+  }, [contact, contactRecordId, currentUserId, routeInitialConversationId, setConversationId]);
 
   const mapContactToAppUser = useCallback(async () => {
     const mapStartedAt = Date.now();
@@ -384,6 +434,9 @@ const useLedgerChatController = ({
     }
 
     if (cachedIdentity?.userId && isUserInstalled(cachedIdentity)) {
+      if (cachedConversationId) {
+        setConversationId(prev => String(prev || '').trim() || cachedConversationId);
+      }
       logLedgerIdentityDiag('CACHE_INSTALLED_STATE', {
         contactRecordId: String(contactRecordId || ''),
         cachedUid: String(cachedIdentity?.userId || '').trim(),
@@ -402,56 +455,112 @@ const useLedgerChatController = ({
       });
     }
 
+    // Freshness TTL short-circuit: skip redundant batchSearchUsers server lookup on repeated opens.
+    const verifiedAt = Number(cachedIdentity?.verifiedAt || 0);
+    const cacheAgeMs = verifiedAt > 0 ? Date.now() - verifiedAt : Number.POSITIVE_INFINITY;
+    const isCanonicalContact = String(contactRecordId || '').startsWith('app_');
+    const cachedUid = String(cachedIdentity?.firebaseUid || cachedIdentity?.userId || '').trim();
+    const isFreshInstalledCache =
+      Boolean(cachedUid) &&
+      Boolean(cachedConversationId) &&
+      isCanonicalContact &&
+      isUserInstalled(cachedIdentity) &&
+      cacheAgeMs < INSTALLED_IDENTITY_TTL_MS;
+    const isFreshUninstalledCache =
+      isExplicitlyUninstalled(cachedIdentity) && cacheAgeMs < UNINSTALLED_IDENTITY_TTL_MS;
+
+    if (isFreshInstalledCache) {
+      peerUserIdRef.current = cachedUid;
+      const freshAppUser = resolved || {
+        userId: cachedUid,
+        firebaseUid: cachedUid,
+        displayName:
+          cachedIdentity?.displayName || contact?.displayName || contact?.savedName || 'Contact',
+        appInstallState: INSTALL_STATE_INSTALLED,
+      };
+      applyIdentityPayload(
+        buildIdentityPayload(
+          {
+            appUser: freshAppUser,
+            userId: cachedUid,
+            firebaseUid: cachedUid,
+            appInstallState: INSTALL_STATE_INSTALLED,
+            conversationId: cachedConversationId,
+          },
+          {allowInstalledRecovery: true},
+        ),
+      );
+      setLoadingChat(false);
+      perfLog('mapContact:end', {
+        source: 'ttl-cache-installed',
+        durationMs: Date.now() - mapStartedAt,
+      });
+      return;
+    }
+
+    if (isFreshUninstalledCache) {
+      setAppUser(null);
+      setIsAppUser(false);
+      setLoadingChat(false);
+      perfLog('mapContact:end', {
+        source: 'ttl-cache-uninstalled',
+        durationMs: Date.now() - mapStartedAt,
+      });
+      return;
+    }
+
+    const requestId = ++mapRequestIdRef.current;
+    const isStaleRequest = () =>
+      !isMountedRef.current || mapRequestIdRef.current !== requestId;
+
+    const runMap = async () => {
     try {
       setLoadingChat(true);
-      const phoneNumber = getContactPhone();
+      const lookupPhones = getContactLookupPhones();
       let user = null;
       let hasPhoneIdentity = false;
 
-      // Try phone-based lookup if phone exists
-      if (phoneNumber && phoneNumber !== 'No phone number') {
+      // Try phone-based lookup if any phone exists
+      if (lookupPhones.length > 0) {
         hasPhoneIdentity = true;
-        const normalizedPhone = normalizePhoneNumber(phoneNumber);
-        if (normalizedPhone) {
-          const lookupPhones = getContactLookupPhones();
-          const usersMap = await batchSearchUsers(lookupPhones);
-          const usersByPhone = buildUsersByPhoneMap(
-            Array.isArray(usersMap) ? usersMap : Object.values(usersMap || {}),
-          );
-          const matched = pickMatchedUserForPhones(usersByPhone, lookupPhones);
-          user = matched?.user || null;
-          logLedgerIdentityDiag('PHONE_LOOKUP_RESULT', {
-            contactRecordId: String(contactRecordId || ''),
-            lookupPhones,
-            matchedPhone: String(matched?.matchedPhone || '').trim(),
-            matchedUid: String(user?.firebaseUid || user?.userId || '').trim(),
-            matchedInstallState: String(user?.appInstallState || '').trim().toLowerCase(),
-          });
-        } else {
-          logLedgerIdentityDiag('PHONE_NORMALIZE_FAILED', {
-            contactRecordId: String(contactRecordId || ''),
-            phoneNumber,
-          });
+        const usersMap = await batchSearchUsers(lookupPhones);
+        if (isStaleRequest()) {
+          return;
         }
+        const usersByPhone = buildUsersByPhoneMap(
+          Array.isArray(usersMap) ? usersMap : Object.values(usersMap || {}),
+        );
+        const matched = pickMatchedUserForPhones(usersByPhone, lookupPhones);
+        user = matched?.user || null;
+        logLedgerIdentityDiag('PHONE_LOOKUP_RESULT', {
+          contactRecordId: String(contactRecordId || ''),
+          lookupPhones,
+          matchedPhone: String(matched?.matchedPhone || '').trim(),
+          matchedUid: String(user?.firebaseUid || user?.userId || '').trim(),
+          matchedInstallState: String(user?.appInstallState || '').trim().toLowerCase(),
+        });
       }
 
-      // If phone lookup failed, fallback to contact object's cached userId
-      if (!user) {
+      // Only fallback to cached contact userId when no phone lookup was possible
+      // and the contact was not explicitly marked uninstalled.
+      if (!user && !hasPhoneIdentity) {
         const contactUserId = String(contact?.userId || contact?.firebaseUid || '').trim();
+        const contactState = normalizeInstallState(contact?.appInstallState);
 
-        if (contactUserId) {
+        if (contactUserId && contactState !== INSTALL_STATE_UNINSTALLED) {
           logLedgerIdentityDiag('CONTACT_IDENTITY_FALLBACK', {
             contactRecordId: String(contactRecordId || ''),
             contactUserId,
             hasPhoneIdentity,
           });
-          // Use contact's cached identity (from previous interactions)
-          // Force INSTALLED state since userId existence proves they're app user
           user = {
             userId: contactUserId,
             firebaseUid: contactUserId,
             displayName: contact?.displayName || contact?.savedName || 'Contact',
-            appInstallState: INSTALL_STATE_INSTALLED,
+            appInstallState:
+              contactState === INSTALL_STATE_INSTALLED
+                ? INSTALL_STATE_INSTALLED
+                : INSTALL_STATE_UNKNOWN,
             photoURL: contact?.photoURL || contact?.photo_url || '',
           };
         }
@@ -465,7 +574,7 @@ const useLedgerChatController = ({
       });
 
       if (user && isUserInstalled(user)) {
-        // State comparison and AsyncStorage update
+        // State comparison and Ledger list update
         const currentContactState = normalizeInstallState(contact?.appInstallState);
         const backendState = normalizeInstallState(user?.appInstallState);
 
@@ -478,19 +587,12 @@ const useLedgerChatController = ({
 
         if (currentContactState !== backendState) {
           try {
-            const raw = await AsyncStorage.getItem('ledgerContacts');
-            const contacts = raw ? JSON.parse(raw) : [];
             const contactRecordId = String(contact?.recordID || '').trim();
-            const contactIndex = contacts.findIndex(
-              item => String(item?.recordID || '').trim() === contactRecordId,
-            );
+            const updated = await updateLedgerContact(contactRecordId, {
+              appInstallState: backendState,
+            });
 
-            if (contactIndex >= 0) {
-              contacts[contactIndex] = {
-                ...contacts[contactIndex],
-                appInstallState: backendState,
-              };
-              await AsyncStorage.setItem('ledgerContacts', JSON.stringify(contacts));
+            if (updated) {
               logLedgerIdentityDiag('STATE_UPDATED', {
                 contactRecordId,
                 fromState: currentContactState,
@@ -539,6 +641,24 @@ const useLedgerChatController = ({
           conversationId: String(convId || '').trim() || null,
         });
         emitInstalledContactRecovery(user);
+        const canonicalId = resolvedUserId ? `app_${resolvedUserId}` : '';
+        if (
+          canonicalId &&
+          String(contact?.recordID || '').trim() &&
+          String(contact?.recordID || '').trim() !== canonicalId &&
+          typeof onCanonicalContactUpgrade === 'function'
+        ) {
+          onCanonicalContactUpgrade({
+            ...contact,
+            recordID: canonicalId,
+            userId: resolvedUserId,
+            firebaseUid: resolvedUserId,
+            username: String(user?.username || contact?.username || '').trim(),
+            appUser: user,
+            isAppUser: 1,
+            appInstallState: normalizeInstallState(user?.appInstallState),
+          });
+        }
         perfLog('mapContact:end', {
           source: hasPhoneIdentity ? 'phone-lookup' : 'contact-fallback',
           durationMs: Date.now() - mapStartedAt,
@@ -592,11 +712,27 @@ const useLedgerChatController = ({
       }
     } catch (error) {
       console.error('Failed to map contact to user:', error);
-      setAppUser(null);
-      setIsAppUser(false);
+      // Preserve last confirmed hydrated identity when offline/network fails.
+      const fallbackState = buildHydratedIdentityState();
+      if (fallbackState?.appUser) {
+        setAppUser(fallbackState.appUser);
+        setIsAppUser(fallbackState.isAppUser);
+        peerUserIdRef.current = derivePeerUserId(fallbackState.appUser) || peerUserIdRef.current;
+      } else {
+        setAppUser(null);
+        setIsAppUser(fallbackState?.isAppUser ?? false);
+      }
     } finally {
       setLoadingChat(false);
     }
+    };
+    const promise = runMap().finally(() => {
+      if (mapContactPromiseRef.current === promise) {
+        mapContactPromiseRef.current = null;
+      }
+    });
+    mapContactPromiseRef.current = promise;
+    return promise;
   }, [
     contact,
     contactRecordId,
@@ -616,12 +752,21 @@ const useLedgerChatController = ({
     getContactLookupPhones,
     applyIdentityPayload,
     buildIdentityPayload,
+    buildHydratedIdentityState,
+    onCanonicalContactUpgrade,
   ]);
 
-  // Returns cached peer ID (resolved during mapContactToAppUser)
+  // Returns peer ID, awaiting any in-flight contact mapping if not yet resolved.
   const resolvePeerUserIdForSync = useCallback(async () => {
-    return peerUserIdRef.current;
-  }, []);
+    if (!peerUserIdRef.current && mapContactPromiseRef.current) {
+      try {
+        await mapContactPromiseRef.current;
+      } catch {
+        // Fallback below handles unresolved state safely.
+      }
+    }
+    return peerUserIdRef.current || derivePeerUserId(appUser || contact);
+  }, [appUser, contact]);
 
   const handleSendMessage = useCallback(async ({conversationId, text, consumed, pressedAt,
     messageId: capturedMessageId, ownerId, receiverId, failure}) => {
@@ -777,6 +922,8 @@ const useLedgerChatController = ({
     showToast,
     applyIdentityPayload,
     buildIdentityPayload,
+    buildHydratedIdentityState,
+    onCanonicalContactUpgrade,
   ]);
 
   composerCallbacksRef.current = {handleSendMessage, showToast};
@@ -803,8 +950,105 @@ const useLedgerChatController = ({
     return onAuthStateChanged(auth, user => setCurrentUserId(user?.uid || null));
   }, [setCurrentUserId]);
 
+  const handleSendMediaMessage = useCallback(async ({
+    conversationId: targetConversationId,
+    messageId: retryMessageId = '',
+    messageType,
+    mediaPath,
+    text = '',
+    mediaDurationMs = 0,
+    mediaSizeBytes = 0,
+    pressedAt = 0,
+  }) => {
+    if (!targetConversationId || !appUser || !mediaPath) {
+      return;
+    }
+    if (!isUserInstalled(appUser)) {
+      setAppUser(null);
+      setIsAppUser(false);
+      showToast('This user is no longer available on the app', 'error');
+      return;
+    }
+    const now = Number(pressedAt) || Date.now();
+    const messageId =
+      String(retryMessageId || '').trim() ||
+      `msg_${now}_${Math.random().toString(36).substr(2, 9)}`;
+    const receiverId = appUser.firebaseUid || appUser.userId;
+    const fallbackLabel = messageType === 'voice' ? 'Voice message' : 'Photo';
+    const messageText = String(text || '').trim() || fallbackLabel;
+    const mediaMimeType = guessMimeTypeFromPath(
+      mediaPath,
+      messageType === 'voice' ? 'audio/ogg' : 'image/jpeg',
+    );
+
+    const optimisticMessage = {
+      id: `msg-${messageId}`,
+      type: 'message',
+      timestamp: now,
+      data: {
+        message_id: messageId,
+        message_text: messageText,
+        message_type: messageType,
+        image_uri: mediaPath,
+        media_duration_ms: Number(mediaDurationMs) || 0,
+        media_size_bytes: Number(mediaSizeBytes) || 0,
+        sender_id: currentUserId || '',
+        receiver_id: receiverId,
+        delivery_status: 'sending',
+        local_only: true,
+        is_read: 0,
+        timestamp: now,
+      },
+    };
+    setUnifiedTimeline(prev => [
+      optimisticMessage,
+      ...(prev || []).filter(item => item.id !== optimisticMessage.id),
+    ]);
+
+    try {
+      await sendMessageToUser(receiverId, {
+        conversationId: targetConversationId,
+        messageId,
+        contactRecordId: String(contact?.recordID || ''),
+        messageText,
+        messageType,
+        imageUri: mediaPath,
+        mediaId: messageId,
+        mediaMimeType,
+        mediaDurationMs: Number(mediaDurationMs) || 0,
+        mediaSizeBytes: Number(mediaSizeBytes) || 0,
+        expectedSenderId: currentUserId,
+        timestamp: now,
+        onPersisted: async () => {
+          const saved = getMessageById(messageId);
+          if (saved) setUnifiedTimeline(prev => upsertChatTimelineMessage(prev, saved));
+          persistDraftContactOnce();
+        },
+      });
+      const saved = getMessageById(messageId);
+      if (saved) setUnifiedTimeline(prev => upsertChatTimelineMessage(prev, saved));
+    } catch (error) {
+      console.error('Failed to send media message:', error);
+      setUnifiedTimeline(prev =>
+        (prev || []).map(item =>
+          item.id === optimisticMessage.id
+            ? {...item, data: {...item.data, delivery_status: 'failed'}}
+            : item,
+        ),
+      );
+      if (error?.code === 'RECEIVER_UNAVAILABLE') {
+        setIsAppUser(false);
+        setAppUser(null);
+        showToast?.('This user is no longer available on Savingo.', 'error');
+      } else {
+        showToast?.(error?.message || 'Failed to send media. Tap to retry.', 'error');
+      }
+    }
+  }, [appUser, contact, currentUserId, persistDraftContactOnce, setAppUser, setIsAppUser, setUnifiedTimeline, showToast]);
+
   return {
     handleSendMessage,
+    handleSendMediaMessage,
     loadCachedChatIdentity,
     mapContactToAppUser,
     resolvePeerUserIdForSync,

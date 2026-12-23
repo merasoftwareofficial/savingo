@@ -41,7 +41,7 @@ export const lightColors = {
     light: '#9CA3AF',
   },
   border: '#E5E7EB',
-  error: '#DC2626',
+  error: '#E05252',
   success: '#059669',
   brandGreenLight: '#059669',
   brandGreenDark: '#065F46',

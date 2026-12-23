@@ -83,6 +83,7 @@ export const resetCoreDatabaseConnections = () => {
     runSafeStep('local', resetLocalDatabaseConnection),
     runSafeStep('accounts', resetAccountsDatabaseConnection),
     runSafeStep('transactions', resetTransactionsDatabaseConnection),
+    runSafeStep('recurring', resetRecurringDatabaseConnection),
     runSafeStep('ledger', resetLedgerDatabaseConnection),
     runSafeStep('chat', resetChatDatabaseConnection),
   ];

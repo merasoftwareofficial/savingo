@@ -16,8 +16,8 @@ const StatTiles = ({tiles = [], style}) => {
         <View key={tile.key} style={styles.tile}>
           <View style={styles.labelRow}>
             {tile.icon ? (
-              <View style={[styles.iconBadge, {backgroundColor: withAlpha(tile.tone, 0.14)}]}>
-                <Icon name={tile.icon} size={11} color={tile.tone} />
+              <View style={[styles.iconBadge, {backgroundColor: tile.tone}]}>
+                <Icon name={tile.icon} size={13} color="#FFFFFF" />
               </View>
             ) : null}
             <Text style={styles.label} numberOfLines={1}>
@@ -54,9 +54,9 @@ const createStyles = colors => StyleSheet.create({
     gap: 5,
   },
   iconBadge: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -1,7 +1,7 @@
 import {DeviceEventEmitter} from 'react-native';
 import {open} from 'react-native-quick-sqlite';
 import {createTransaction} from './transactionsDatabase';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {executeScheduledAction} from './scheduledActionExecutor';
 import {cancelNativeAlarm, scheduleNativeAlarm} from './scheduledAlarmService';
 import {notificationService} from './NotificationService';
@@ -600,7 +600,7 @@ export const createScheduledEntry = async ({
       ],
     );
 
-    queueBackupFromStorage();
+    markBackupDirty();
     await scheduleNativeAlarm(result.insertId, normalizedStartAt);
     return {success: true, insertId: result.insertId};
   } catch (error) {
@@ -714,7 +714,7 @@ export const processDueSchedules = async (runAt = Date.now()) => {
     }
 
     if (processedEntries > 0) {
-      queueBackupFromStorage();
+      markBackupDirty();
     }
     return processedEntries;
   } catch (error) {
@@ -737,7 +737,7 @@ export const processScheduledEntryById = async (
 
     const result = await processSingleSchedule(db, schedule, runAt);
     if (result.processedEntries > 0) {
-      queueBackupFromStorage();
+      markBackupDirty();
       await notifyScheduleExecution(
         result.schedule,
         result.processedEntries,
@@ -759,7 +759,7 @@ export const deactivateSchedule = scheduleId => {
       'UPDATE recurring_schedules SET is_active = 0, updated_at = ? WHERE id = ?',
       [Date.now(), scheduleId],
     );
-    queueBackupFromStorage();
+    markBackupDirty();
     cancelExactAlarmForId(scheduleId).catch(error => {
       console.error('Failed to cancel exact alarm during deactivate:', error);
     });
@@ -774,7 +774,7 @@ export const deleteRecurringSchedule = scheduleId => {
   try {
     const db = getDB();
     db.execute('DELETE FROM recurring_schedules WHERE id = ?', [scheduleId]);
-    queueBackupFromStorage();
+    markBackupDirty();
     cancelExactAlarmForId(scheduleId).catch(error => {
       console.error('Failed to cancel exact alarm during delete:', error);
     });

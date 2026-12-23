@@ -60,7 +60,7 @@ const DashboardAccountSection = ({
                 {/* Name + Period */}
                 <View style={sectionStyles.nameCol}>
                   <View style={sectionStyles.nameRow}>
-                    <Text style={[sectionStyles.name, {color: colors.text.primary}]} numberOfLines={1}>
+                    <Text style={[sectionStyles.name, {color: colors.text.primary}]} numberOfLines={2}>
                       {account.account_name}
                     </Text>
                   </View>

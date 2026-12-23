@@ -133,7 +133,13 @@ const AppNavigator = ({onReady, onRouteChange}) => {
           name="CreditCardAccountDetail"
           component={CreditCardAccountScreen}
         />
-        <Stack.Screen name="MoreNative" component={MoreScreen} />
+        <Stack.Screen name="MoreNative" component={MoreScreen} options={{
+          animation: 'slide_from_right',
+          transitionSpec: {
+            open: {animation: 'timing', config: {duration: 120}},
+            close: {animation: 'timing', config: {duration: 120}},
+          },
+        }} />
         <Stack.Screen name="ProfileSettingsNative" component={ProfileSettings} />
         <Stack.Screen name="ProfileSettings" component={ProfileSettings} />
         <Stack.Screen name="AmountEntry" component={AmountEntryScreen} />

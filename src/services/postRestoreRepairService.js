@@ -1,6 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {fetchUsersByPhones} from './api';
 import {remapLedgerContactRecordIds} from './ledgerDatabase';
+import {
+  readLedgerContacts,
+  resetLedgerContactStoreSession,
+  saveLedgerContacts,
+} from './ledgerContactStore';
 
 const LEDGER_CONTACTS_KEY = 'ledgerContacts';
 const APP_USERS_CACHE_KEY = 'ledgerAppUsersCache';
@@ -297,9 +302,7 @@ const clearDerivedCaches = async () => {
 };
 
 const repairLedgerContacts = async () => {
-  const raw = await AsyncStorage.getItem(LEDGER_CONTACTS_KEY);
-  const parsed = raw ? JSON.parse(raw) : [];
-  const contacts = Array.isArray(parsed) ? parsed : [];
+  const contacts = await readLedgerContacts();
   if (!contacts.length) {
     return {updated: 0, deduped: 0};
   }
@@ -310,63 +313,36 @@ const repairLedgerContacts = async () => {
   const response = allPhones.length ? await fetchUsersByPhones(allPhones) : {users: []};
   const usersByPhone = buildUsersByPhoneMap(response?.users || []);
 
-  const next = [];
-  const seenRecordIds = new Set();
-  const seenUserIds = new Set();
-  let updated = 0;
-  let deduped = 0;
-
+  const updates = [];
   contacts.forEach(contact => {
     const phones = extractContactPhones(contact);
     const matchedPhone = phones.find(phone => usersByPhone.has(phone));
     const matchedUser = matchedPhone ? usersByPhone.get(matchedPhone) : null;
     const matchedUserId = String(matchedUser?.firebaseUid || matchedUser?.userId || '').trim();
-
-    const normalized = {
+    if (!matchedUserId) {
+      return;
+    }
+    updates.push({
       ...contact,
-    };
-
-    if (matchedUserId) {
-      normalized.recordID = `app_${matchedUserId}`;
-      normalized.isAppUser = 1;
-      normalized.userId = matchedUserId;
-      normalized.username = String(matchedUser?.username || normalized.username || '').trim();
-      normalized.numberChanged = matchedUser?.status === 'number_changed';
-      normalized.currentPhone = String(matchedUser?.currentPhone || matchedUser?.mobile || '');
-      normalized.oldPhone = String(matchedUser?.oldPhone || '');
-      updated += 1;
-    }
-
-    const dedupeKey = matchedUserId
-      ? `uid:${matchedUserId}`
-      : `rid:${String(normalized.recordID || '')}`;
-
-    if (matchedUserId && seenUserIds.has(matchedUserId)) {
-      deduped += 1;
-      return;
-    }
-    if (!matchedUserId && seenRecordIds.has(String(normalized.recordID || ''))) {
-      deduped += 1;
-      return;
-    }
-
-    if (matchedUserId) {
-      seenUserIds.add(matchedUserId);
-    } else {
-      seenRecordIds.add(String(normalized.recordID || ''));
-    }
-
-    if (dedupeKey) {
-      next.push(normalized);
-    }
+      isAppUser: 1,
+      userId: matchedUserId,
+      username: String(matchedUser?.username || contact.username || '').trim(),
+      numberChanged: matchedUser?.status === 'number_changed',
+      currentPhone: String(matchedUser?.currentPhone || matchedUser?.mobile || ''),
+      oldPhone: String(matchedUser?.oldPhone || ''),
+    });
   });
 
-  await AsyncStorage.setItem(LEDGER_CONTACTS_KEY, JSON.stringify(next));
-  return {updated, deduped};
+  // The store moves a contact to its app_<uid> id together with its entries,
+  // name and pin, and merges two contacts of the same user into one.
+  await saveLedgerContacts(updates);
+  const remaining = (await readLedgerContacts()).length;
+  return {updated: updates.length, deduped: contacts.length - remaining};
 };
 
 export const runPostRestoreRepair = async () => {
   try {
+    resetLedgerContactStoreSession();
     const removedCacheKeys = await clearDerivedCaches();
     const repairedContacts = await repairLedgerContacts();
     await AsyncStorage.setItem(REPAIR_DONE_KEY, String(Date.now()));

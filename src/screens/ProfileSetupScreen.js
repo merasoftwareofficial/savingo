@@ -30,7 +30,7 @@ import {
   refreshCanonicalSessionUser,
   writeCachedSessionUser,
 } from '../services/sessionService';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {initAccountsDatabase} from '../services/accountsDatabase';
 import {getFirebaseToken} from '../utils/tokenManager';
 import {COUNTRIES, countryToCurrency} from '../utils/countries';
@@ -743,7 +743,7 @@ const ProfileSetupScreen = ({navigation, route}) => {
         restoreDecisionPending: false,
         postLoginRequiredRoute: 'Home',
       });
-      queueBackupFromStorage();
+      markBackupDirty();
       initialCountryRef.current = resolvedCountryForSubmit;
       PROFILE_SETUP_LOG('submit:success', {
         isFromMore,

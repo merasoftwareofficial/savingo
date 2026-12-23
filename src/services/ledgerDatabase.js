@@ -1,20 +1,53 @@
 import {open} from 'react-native-quick-sqlite';
+import {deleteLocalMedia} from './mediaStorageService';
 
-export const getLedgerTransactionsPage = (recordId, limit = 50, before = null) => {
+export const getLedgerTransactionsPage = (
+  recordId,
+  limit = 50,
+  before = null,
+  {after = null, inclusive = false} = {},
+) => {
   const database = getDB();
   const size = Math.max(1, Math.floor(Number(limit) || 50));
-  const cursorSql = before ? " AND (COALESCE(transaction_date, 0) < ? OR (COALESCE(transaction_date, 0) = ? AND ('txn-' || id) < ?))" : '';
+  if (after) {
+    const parameters = [String(recordId), after.timestamp, after.timestamp, after.id, size];
+    const rows = database.execute(
+      `SELECT * FROM ledger_transactions WHERE contact_record_id = ?
+       AND (transaction_date > ? OR (transaction_date = ? AND ('txn-' || id) > ?))
+       ORDER BY transaction_date ASC, CAST(id AS TEXT) ASC LIMIT ?`,
+      parameters,
+    ).rows?._array || [];
+    return rows.reverse();
+  }
+  const op = inclusive ? '<=' : '<';
+  const cursorSql = before
+    ? ` AND (transaction_date < ? OR (transaction_date = ? AND ('txn-' || id) ${op} ?))`
+    : '';
   const parameters = [String(recordId)];
   if (before) parameters.push(before.timestamp, before.timestamp, before.id);
   parameters.push(size);
   return database.execute(`SELECT * FROM ledger_transactions WHERE contact_record_id = ?
-    ${cursorSql} ORDER BY COALESCE(transaction_date, 0) DESC, CAST(id AS TEXT) DESC LIMIT ?`, parameters).rows?._array || [];
+    ${cursorSql} ORDER BY transaction_date DESC, CAST(id AS TEXT) DESC LIMIT ?`, parameters).rows?._array || [];
 };
 
 const DB_NAME = 'ledgerDB.db';
 let db = null;
+let isLedgerDbInitialized = false;
 
-const openLedgerDatabase = () => open({name: DB_NAME});
+const configureLedgerDatabasePragmas = database => {
+  try {
+    database.execute('PRAGMA journal_mode = WAL');
+    database.execute('PRAGMA synchronous = NORMAL');
+  } catch {
+    // Ignore PRAGMA failures on restricted or in-memory SQLite builds.
+  }
+};
+
+const openLedgerDatabase = () => {
+  const database = open({name: DB_NAME});
+  configureLedgerDatabasePragmas(database);
+  return database;
+};
 
 const resetClosedLedgerHandle = () => {
   if (!db) {
@@ -32,13 +65,7 @@ const resetClosedLedgerHandle = () => {
 // Get database instance
 const getDB = () => {
   if (db) {
-    try {
-      db.execute('SELECT 1');
-      return db;
-    } catch (error) {
-      console.warn('Ledger database handle became stale, reopening:', error);
-      resetClosedLedgerHandle();
-    }
+    return db;
   }
   try {
     db = openLedgerDatabase();
@@ -49,16 +76,40 @@ const getDB = () => {
   }
 };
 
+const ledgerResetListeners = new Set();
+
+export const registerLedgerResetListener = listener => {
+  if (typeof listener !== 'function') {
+    return () => {};
+  }
+  ledgerResetListeners.add(listener);
+  return () => {
+    ledgerResetListeners.delete(listener);
+  };
+};
+
 export const resetLedgerDatabaseConnection = () => {
   try {
+    isLedgerDbInitialized = false;
     resetClosedLedgerHandle();
   } catch (error) {
     console.warn('Failed to close ledger database handle:', error);
+  } finally {
+    ledgerResetListeners.forEach(listener => {
+      try {
+        listener();
+      } catch {
+        // Ignore reset listener errors.
+      }
+    });
   }
 };
 
 // Initialize database and create tables
 export const initLedgerDatabase = () => {
+  if (isLedgerDbInitialized && db) {
+    return;
+  }
   try {
     const db = getDB();
 
@@ -73,6 +124,7 @@ export const initLedgerDatabase = () => {
               source_origin_key TEXT,
               sync_tag TEXT,
               is_deleted INTEGER NOT NULL DEFAULT 0,
+              image_uri TEXT,
               transaction_date INTEGER NOT NULL,
               created_at INTEGER NOT NULL,
               edit_count INTEGER NOT NULL DEFAULT 0,
@@ -144,6 +196,13 @@ export const initLedgerDatabase = () => {
             // Column already exists, ignore
           }
 
+          // Optional receipt/bill image relative path.
+          try {
+            db.execute(`ALTER TABLE ledger_transactions ADD COLUMN image_uri TEXT`);
+          } catch (e) {
+            // Column already exists, ignore
+          }
+
           // Remove legacy nickname table
           try {
             db.execute('DROP TABLE IF EXISTS contact_nicknames');
@@ -169,7 +228,104 @@ export const initLedgerDatabase = () => {
           } catch (e) {
             // Index already exists, ignore
           }
+
+          try {
+            db.execute(`
+              CREATE INDEX IF NOT EXISTS idx_ledger_contact_deleted_date
+              ON ledger_transactions(contact_record_id, is_deleted, transaction_date DESC);
+            `);
+          } catch (e) {
+            // Index already exists, ignore
+          }
       
+          // Ledger list (SSOT). It lives next to the entries so backup,
+          // restore and logout always keep the list and its data together.
+          db.execute(`
+            CREATE TABLE IF NOT EXISTS ledger_contacts (
+              record_id TEXT PRIMARY KEY,
+              user_id TEXT,
+              data TEXT NOT NULL,
+              pin_order INTEGER,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+          `);
+
+          // Migrate legacy column-based ledger_contacts tables (pre-data JSON schema)
+          // so old app updates and restored backups preserve all names, phones, and user IDs.
+          try {
+            const tableInfo = db.execute('PRAGMA table_info(ledger_contacts)').rows?._array || [];
+            const cols = new Set(tableInfo.map(col => String(col?.name || '').trim()));
+            const hadDataCol = cols.has('data');
+            if (!cols.has('user_id')) {
+              db.execute('ALTER TABLE ledger_contacts ADD COLUMN user_id TEXT');
+            }
+            if (!hadDataCol) {
+              db.execute("ALTER TABLE ledger_contacts ADD COLUMN data TEXT NOT NULL DEFAULT '{}'");
+            }
+            if (!cols.has('pin_order')) {
+              db.execute('ALTER TABLE ledger_contacts ADD COLUMN pin_order INTEGER');
+            }
+            const hasLegacyCols =
+              cols.has('display_name') || cols.has('phone') || cols.has('given_name');
+            if (!hadDataCol || hasLegacyCols) {
+              const legacyRows =
+                db.execute(
+                  "SELECT * FROM ledger_contacts WHERE data IS NULL OR TRIM(data) = '' OR TRIM(data) = '{}'",
+                ).rows?._array || [];
+              if (legacyRows.length > 0) {
+                const now = Date.now();
+                db.execute('BEGIN TRANSACTION');
+                try {
+                  legacyRows.forEach(row => {
+                    const recordId = String(row.record_id || '').trim();
+                    if (!recordId) {
+                      return;
+                    }
+                    const uid = String(row.user_id || '').trim();
+                    const phone = String(row.phone || '').trim();
+                    const payload = {
+                      recordID: recordId,
+                      displayName: String(row.display_name || '').trim(),
+                      givenName: String(row.given_name || '').trim(),
+                      familyName: String(row.family_name || '').trim(),
+                      phoneNumbers: phone ? [{number: phone}] : [],
+                      isAppUser: Number(row.is_app_user) === 1 || Boolean(uid) ? 1 : 0,
+                      userId: uid,
+                      username: String(row.username || '').trim(),
+                    };
+                    db.execute(
+                      'UPDATE ledger_contacts SET data = ?, user_id = COALESCE(NULLIF(TRIM(user_id), \'\'), ?), updated_at = ? WHERE record_id = ?',
+                      [JSON.stringify(payload), uid || null, now, recordId],
+                    );
+                  });
+                  db.execute('COMMIT');
+                } catch (migrationError) {
+                  db.execute('ROLLBACK');
+                  throw migrationError;
+                }
+              }
+            }
+          } catch (e) {
+            console.warn('Legacy ledger_contacts migration failed:', e);
+          }
+
+          db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ledger_contacts_user ON ledger_contacts(user_id)',
+          );
+          db.execute(
+            'CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT)',
+          );
+
+          // Normalize legacy NULL soft-delete flags so indexed `is_deleted = 0`
+          // per-contact queries match `COALESCE(is_deleted, 0) = 0` summary totals.
+          try {
+            db.execute('UPDATE ledger_transactions SET is_deleted = 0 WHERE is_deleted IS NULL');
+          } catch (e) {
+            // Ignore if table not yet populated
+          }
+
+          isLedgerDbInitialized = true;
           console.log('Ledger database initialized successfully');
         } catch (error) {
           console.error('Failed to initialize ledger database:', error);
@@ -195,6 +351,7 @@ export const initLedgerDatabase = () => {
           const sourceUserId = String(metadata?.sourceUserId || '').trim();
           const sourceOriginKey = String(metadata?.sourceOriginKey || '').trim();
           const syncTag = String(metadata?.syncTag || '').trim();
+          const imageUri = String(metadata?.imageUri || '').trim();
           const allowUpsertByOrigin = metadata?.allowUpsertByOrigin !== false;
           const normalizedEditHistoryJson = (() => {
             const incoming = metadata?.editHistory;
@@ -239,7 +396,7 @@ export const initLedgerDatabase = () => {
               const existingId = Number(existingRows[0]?.id);
                db.execute(
                  `UPDATE ledger_transactions
-                 SET contact_record_id = ?, amount = ?, type = ?, note = ?, source_user_id = ?, transaction_date = ?, sync_tag = COALESCE(?, sync_tag), edit_history = COALESCE(?, edit_history)
+                 SET contact_record_id = ?, amount = ?, type = ?, note = ?, source_user_id = ?, transaction_date = ?, sync_tag = COALESCE(?, sync_tag), edit_history = COALESCE(?, edit_history), image_uri = COALESCE(?, image_uri)
                  WHERE id = ?`,
                  [
                    String(contactRecordId),
@@ -250,6 +407,7 @@ export const initLedgerDatabase = () => {
                    transactionTimestamp,
                    syncTag || null,
                    normalizedEditHistoryJson,
+                   imageUri || null,
                    existingId,
                  ]
                );
@@ -258,8 +416,8 @@ export const initLedgerDatabase = () => {
           }
 
           const result = db.execute(
-            `INSERT INTO ledger_transactions (contact_record_id, amount, type, note, source_user_id, source_origin_key, sync_tag, transaction_date, created_at, edit_history)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO ledger_transactions (contact_record_id, amount, type, note, source_user_id, source_origin_key, sync_tag, image_uri, transaction_date, created_at, edit_history)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               String(contactRecordId),
               numAmount,
@@ -268,6 +426,7 @@ export const initLedgerDatabase = () => {
               sourceUserId || null,
               sourceOriginKey || null,
               syncTag || null,
+              imageUri || null,
               transactionTimestamp,
               createdAtTimestamp,
               normalizedEditHistoryJson,
@@ -305,33 +464,26 @@ export const initLedgerDatabase = () => {
       // Negative balance = You owe contact (you received more than paid)
       export const calculateContactBalance = contactRecordId => {
         try {
-          const transactions = getTransactionsByContact(contactRecordId);
-      
-          let totalPaid = 0;  // Money you gave to contact (udhar diya)
-          let totalGet = 0;   // Money you received back from contact (wapas liya)
-      
-          transactions.forEach(txn => {
-            if (Number(txn.is_deleted) === 1) {
-              return;
-            }
-            const amount = Number(txn.amount) || 0;
-            if (txn.type === 'paid') {
-              totalPaid += amount;
-            } else if (txn.type === 'get') {
-              totalGet += amount;
-            }
-          });
-      
-          // Net balance = Total Paid - Total Received
-          // Positive = Contact owes you
-          // Negative = You owe contact
+          const db = getDB();
+          const result = db.execute(
+            `SELECT
+              SUM(CASE WHEN type = 'paid' THEN amount ELSE 0 END) AS total_paid,
+              SUM(CASE WHEN type = 'get' THEN amount ELSE 0 END) AS total_get,
+              COUNT(*) AS transaction_count
+            FROM ledger_transactions
+            WHERE contact_record_id = ? AND is_deleted = 0`,
+            [String(contactRecordId)],
+          );
+          const row = result.rows?._array?.[0] || {};
+          const totalPaid = Number(row.total_paid) || 0;
+          const totalGet = Number(row.total_get) || 0;
           const netBalance = totalPaid - totalGet;
-      
+
           return {
             netBalance,
             totalPaid,
             totalGet,
-            transactionCount: transactions.filter(txn => Number(txn.is_deleted) !== 1).length,
+            transactionCount: Number(row.transaction_count) || 0,
           };
         } catch (error) {
           console.error('Failed to calculate balance:', error);
@@ -355,7 +507,7 @@ export const initLedgerDatabase = () => {
               SUM(CASE WHEN type = 'get' THEN amount ELSE 0 END) as total_get,
               COUNT(*) as transaction_count
             FROM ledger_transactions
-            WHERE COALESCE(is_deleted, 0) = 0
+            WHERE is_deleted = 0
             GROUP BY contact_record_id
           `);
       
@@ -443,6 +595,25 @@ export const initLedgerDatabase = () => {
         }
       };
 
+      // Update transaction note by source_origin_key (for incoming sync updates)
+      export const updateLedgerTransactionNoteByOriginKey = (sourceOriginKey, nextNote) => {
+        const key = String(sourceOriginKey || '').trim();
+        if (!key) {
+          return {success: false};
+        }
+        try {
+          const db = getDB();
+          const result = db.execute(
+            'UPDATE ledger_transactions SET note = ? WHERE source_origin_key = ? AND COALESCE(is_deleted, 0) = 0',
+            [String(nextNote || ''), key]
+          );
+          return {success: true, rowsAffected: Number(result?.rowsAffected || 0)};
+        } catch (error) {
+          console.error('Failed to update ledger transaction note by origin key:', error);
+          throw error;
+        }
+      };
+
 // Delete a transaction
       export const deleteTransaction = transactionId => {
         try {
@@ -457,6 +628,25 @@ export const initLedgerDatabase = () => {
           throw error;
         }
       };
+
+      // Soft-delete a transaction by source_origin_key (for incoming sync deletes)
+      export const deleteTransactionByOriginKey = sourceOriginKey => {
+        const key = String(sourceOriginKey || '').trim();
+        if (!key) {
+          return {success: false};
+        }
+        try {
+          const db = getDB();
+          const result = db.execute(
+            'UPDATE ledger_transactions SET is_deleted = 1 WHERE source_origin_key = ? AND COALESCE(is_deleted, 0) = 0',
+            [key]
+          );
+          return {success: true, rowsAffected: Number(result?.rowsAffected || 0)};
+        } catch (error) {
+          console.error('Failed to delete transaction by origin key:', error);
+          throw error;
+        }
+      };
       
       // Delete all transactions for a specific contact
       
@@ -465,12 +655,22 @@ export const initLedgerDatabase = () => {
         try {
       
           const db = getDB();
-      
+
+          const mediaRows =
+            db.execute(
+              `SELECT image_uri FROM ledger_transactions WHERE contact_record_id = ? AND image_uri IS NOT NULL AND image_uri != ''`,
+              [String(contactRecordId)],
+            ).rows?._array || [];
+
           db.execute('DELETE FROM ledger_transactions WHERE contact_record_id = ?', [
-      
             String(contactRecordId),
-      
           ]);
+
+          mediaRows.forEach(row => {
+            if (row?.image_uri) {
+              void deleteLocalMedia(row.image_uri);
+            }
+          });
       
           console.log(
       
@@ -508,7 +708,10 @@ export const initLedgerDatabase = () => {
       
           db.execute('DELETE FROM contact_names');
 
-      
+          db.execute('DELETE FROM ledger_contacts');
+
+          db.execute('DELETE FROM ledger_meta');
+
           console.log('All ledger data cleared successfully.');
       
           return {success: true};
@@ -590,6 +793,28 @@ export const initLedgerDatabase = () => {
         } catch (error) {
           console.error(`Failed to delete contact name for contact ${contactRecordId}:`, error);
           throw error;
+        }
+      };
+
+      // Remove placeholder-only contact_names rows (e.g., "Unnamed Contact").
+      export const deletePlaceholderContactNames = placeholderNames => {
+        try {
+          const normalized = Array.from(placeholderNames || [])
+            .map(name => String(name || '').trim().toLowerCase())
+            .filter(Boolean);
+          if (!normalized.length) {
+            return 0;
+          }
+          const db = getDB();
+          const placeholders = normalized.map(() => '?').join(', ');
+          const result = db.execute(
+            `DELETE FROM contact_names WHERE LOWER(TRIM(display_name)) IN (${placeholders})`,
+            normalized,
+          );
+          return Number(result?.rowsAffected || 0);
+        } catch (error) {
+          console.warn('Failed to delete placeholder contact names:', error);
+          return 0;
         }
       };
 
@@ -773,6 +998,8 @@ export const getDistinctContactRecordIds = () => {
                 );
                 updatedContactNames += Number(nameResult?.rowsAffected || 0);
               }
+
+              moveLedgerContactRow(db, fromId, toId, now);
             });
             db.execute('COMMIT');
           } catch (error) {
@@ -851,5 +1078,134 @@ export const getDistinctContactRecordIds = () => {
         }
       };
 
+// ---- Ledger list rows (ledger_contacts). Business rules: ledgerContactStore.js ----
 
+const parseContactRow = row => {
+  let data = {};
+  try {
+    data = JSON.parse(row.data || '{}') || {};
+  } catch {
+    data = {};
+  }
+  const legacyPhone = String(row.phone || '').trim();
+  const legacyUid = String(row.user_id || '').trim();
+  if (!data.displayName && row.display_name) {
+    data.displayName = String(row.display_name).trim();
+  }
+  if (!data.givenName && row.given_name) {
+    data.givenName = String(row.given_name).trim();
+  }
+  if (!data.familyName && row.family_name) {
+    data.familyName = String(row.family_name).trim();
+  }
+  if ((!Array.isArray(data.phoneNumbers) || !data.phoneNumbers.length) && legacyPhone) {
+    data.phoneNumbers = [{number: legacyPhone}];
+  }
+  if (!data.userId && legacyUid) {
+    data.userId = legacyUid;
+  }
+  if (!data.username && row.username) {
+    data.username = String(row.username).trim();
+  }
+  if (data.isAppUser === undefined && (row.is_app_user !== undefined || legacyUid)) {
+    data.isAppUser = Number(row.is_app_user) === 1 || Boolean(legacyUid) ? 1 : 0;
+  }
+  return {
+    recordId: row.record_id,
+    userId: legacyUid,
+    pinOrder: row.pin_order === null || row.pin_order === undefined ? null : Number(row.pin_order),
+    data: {...data, recordID: row.record_id},
+  };
+};
 
+// Keeps one row per contact when its id changes: the target row wins, the
+// source row's missing fields and pin are carried over, the source is removed.
+const moveLedgerContactRow = (database, fromId, toId, now) => {
+  const rows = database.execute(
+    'SELECT * FROM ledger_contacts WHERE record_id IN (?, ?)',
+    [fromId, toId],
+  ).rows?._array || [];
+  const from = rows.find(row => row.record_id === fromId);
+  if (!from) {
+    return;
+  }
+  const to = rows.find(row => row.record_id === toId);
+  const fromParsed = parseContactRow(from);
+  if (to) {
+    const toParsed = parseContactRow(to);
+    database.execute(
+      'UPDATE ledger_contacts SET data = ?, user_id = COALESCE(user_id, ?), pin_order = COALESCE(pin_order, ?), updated_at = ? WHERE record_id = ?',
+      [
+        JSON.stringify({...fromParsed.data, ...toParsed.data, recordID: toId}),
+        from.user_id,
+        from.pin_order,
+        now,
+        toId,
+      ],
+    );
+    database.execute('DELETE FROM ledger_contacts WHERE record_id = ?', [fromId]);
+    return;
+  }
+  database.execute(
+    'UPDATE ledger_contacts SET record_id = ?, data = ?, updated_at = ? WHERE record_id = ?',
+    [toId, JSON.stringify({...fromParsed.data, recordID: toId}), now, fromId],
+  );
+};
+
+export const readLedgerContactRows = () =>
+  (getDB().execute('SELECT * FROM ledger_contacts ORDER BY rowid ASC').rows?._array || [])
+    .map(parseContactRow);
+
+export const writeLedgerContactRow = ({recordId, userId, data}) => {
+  const now = Date.now();
+  getDB().execute(
+    `INSERT INTO ledger_contacts (record_id, user_id, data, pin_order, created_at, updated_at)
+     VALUES (?, ?, ?, NULL, ?, ?)
+     ON CONFLICT(record_id) DO UPDATE SET user_id = excluded.user_id, data = excluded.data, updated_at = excluded.updated_at`,
+    [recordId, userId || null, JSON.stringify({...data, recordID: recordId}), now, now],
+  );
+};
+
+export const deleteLedgerContactRow = recordId => {
+  getDB().execute('DELETE FROM ledger_contacts WHERE record_id = ?', [String(recordId)]);
+};
+
+export const writeLedgerContactPinOrder = recordIds => {
+  const database = getDB();
+  database.execute('BEGIN TRANSACTION');
+  try {
+    database.execute('UPDATE ledger_contacts SET pin_order = NULL WHERE pin_order IS NOT NULL');
+    recordIds.forEach((recordId, index) => {
+      database.execute('UPDATE ledger_contacts SET pin_order = ? WHERE record_id = ?', [index, String(recordId)]);
+    });
+    database.execute('COMMIT');
+  } catch (error) {
+    database.execute('ROLLBACK');
+    throw error;
+  }
+};
+
+export const readLedgerMeta = key =>
+  getDB().execute('SELECT value FROM ledger_meta WHERE key = ?', [key]).rows?._array?.[0]?.value ?? null;
+
+export const writeLedgerMeta = (key, value) => {
+  getDB().execute(
+    'INSERT INTO ledger_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    [key, String(value)],
+  );
+};
+
+// Contacts that have ledger entries or a saved name (a name is only saved
+// for contacts that were in the list; Delete removes both).
+export const readLedgerRecordIdsWithData = () => {
+  const database = getDB();
+  const fromEntries = database.execute(
+    'SELECT DISTINCT contact_record_id AS id FROM ledger_transactions WHERE COALESCE(is_deleted, 0) = 0',
+  ).rows?._array || [];
+  const fromNames = database.execute(
+    'SELECT contact_record_id AS id, display_name AS name FROM contact_names',
+  ).rows?._array || [];
+  const names = new Map(fromNames.map(row => [String(row.id), String(row.name || '')]));
+  const ids = new Set([...fromEntries, ...fromNames].map(row => String(row.id || '')).filter(Boolean));
+  return Array.from(ids).map(id => ({recordId: id, name: names.get(id) || ''}));
+};

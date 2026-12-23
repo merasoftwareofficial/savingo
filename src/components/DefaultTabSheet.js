@@ -6,7 +6,7 @@ import {spacing, radius} from '../utils/theme';
 import ListRow from './ui/ListRow';
 import {useTheme} from '../context/ThemeContext';
 import {useAppAlert} from '../context/AppAlertContext';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {
   DEFAULT_TAB_OPTIONS,
   normalizeDefaultTab,
@@ -28,7 +28,7 @@ const DefaultTabSheet = ({visible, value, onClose, onChanged}) => {
     onClose?.();
     try {
       await writeDefaultTabPreference(normalized);
-      queueBackupFromStorage();
+      markBackupDirty();
     } catch (error) {
       console.error('Failed to save default tab:', error);
       onChanged?.(previous);

@@ -62,6 +62,8 @@ import {
 import {readCachedSessionUser, writeCachedSessionUser} from './src/services/sessionService';
 import PhoneClaimDecisionModal from './src/components/PhoneClaimDecisionModal';
 import {createPerfTimer, perfLog, perfNow} from './src/utils/perfLogger';
+import {scheduleAutoBackupCheck} from './src/utils/backupQueue';
+import {syncSettingsIfChanged} from './src/services/settingsSync';
 // import { initializeChatFeature } from './src/services/chatInitializer';
 
 type StartupGlobal = {
@@ -821,6 +823,8 @@ function AppContent() {
       postNavDeferredWorkTimerRef.current = setTimeout(() => {
         postNavDeferredWorkTimerRef.current = null;
         InteractionManager.runAfterInteractions(() => {
+          scheduleAutoBackupCheck();
+          syncSettingsIfChanged();
           void (async () => {
             try {
               await flushPendingChatActions();
@@ -1020,11 +1024,15 @@ function AppContent() {
           /inactive|background/
         );
         currentAppStateRef.current = nextState;
+        if (nextState === 'background') {
+          syncSettingsIfChanged();
+        }
         if (wasBackgrounded && nextState === 'active') {
           runUpdateCheck();
           InteractionManager.runAfterInteractions(() => {
             void processPendingAccountShortcut();
             void flushPendingChatActions();
+            scheduleAutoBackupCheck();
           });
           schedulePendingChatOpenIntent({
             launchSource: 'app-active',
@@ -1185,11 +1193,7 @@ function AppContent() {
     <ChatStoreProvider>
       <ToastProvider>
         <SessionUserProvider>
-          <StatusBar
-            translucent
-            barStyle={statusBarStyle}
-            backgroundColor="transparent"
-          />
+          <StatusBar barStyle={statusBarStyle} />
           <View style={styles.root}>
             <AppNavigator
               onReady={handleNavigationReady}

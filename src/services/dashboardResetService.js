@@ -3,7 +3,7 @@ import {open} from 'react-native-quick-sqlite';
 import {initAccountsDatabase} from './accountsDatabase';
 import {initTransactionsDatabase} from './transactionsDatabase';
 import {initRecurringDatabase} from './recurringDatabase';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {DEFAULT_TAB_STORAGE_KEY} from '../utils/defaultTabPreference';
 
 const DB_NAME = 'accountsDB.db';
@@ -41,7 +41,7 @@ export const resetDashboardData = async () => {
     initAccountsDatabase();
     await AsyncStorage.multiRemove(DASHBOARD_PREF_KEYS);
 
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to reset dashboard data:', error);

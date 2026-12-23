@@ -54,6 +54,12 @@ export const ensureDriveScopesSilent = async () => {
 
 export const ensureDriveScopes = ensureDriveScopesInteractive;
 
+// The Google account Drive calls run as. Local labels can be wiped; this cannot.
+export const hasDriveAccount = () => GoogleSignin.hasPreviousSignIn();
+
+export const getDriveAccountEmail = () =>
+  String(GoogleSignin.getCurrentUser()?.user?.email || '').trim();
+
 const driveFetch = async (url, options = {}) => {
   const token = await getAccessToken();
   if (!token) {
@@ -78,7 +84,7 @@ export const listAppDataFiles = async (nameFilter = null) => {
   const q = nameFilter ? `name='${nameFilter.replace(/'/g, "\\'")}'` : null;
   const params = new URLSearchParams({
     spaces: 'appDataFolder',
-    fields: 'files(id,name,modifiedTime,size)',
+    fields: 'files(id,name,modifiedTime,size,appProperties)',
   });
   if (q) {
     params.set('q', q);
@@ -101,6 +107,7 @@ export const uploadAppDataFile = async ({
   mimeType = 'application/zip',
   existingFileId = null,
   onProgress = null,
+  appProperties = null,
 }) => {
   const token = await getAccessToken();
   if (!token) {
@@ -112,6 +119,7 @@ export const uploadAppDataFile = async ({
     name: fileName,
     mimeType,
     parents: ['appDataFolder'],
+    ...(appProperties ? {appProperties} : {}),
   };
 
   const getLocationHeader = response => {
@@ -138,7 +146,20 @@ export const uploadAppDataFile = async ({
         onProgress(written, total || fileSize);
       }
     });
-    return response.json();
+    // RNBlobUtil resolves on any HTTP status. Only a 2xx reply carrying the
+    // Drive file id means the file is really stored.
+    const status = Number(response?.info?.()?.status || 0);
+    let body = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    if (status < 200 || status >= 300 || !body?.id) {
+      const reason = body?.error?.message || 'no file id';
+      throw new Error(`Drive upload failed: ${status} ${reason}`);
+    }
+    return body;
   };
 
   if (existingFileId) {

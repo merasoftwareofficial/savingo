@@ -8,10 +8,10 @@ import {
 import {resolveConversationOpenIntent} from './chatSystem';
 import {ensureLedgerDatabaseReady} from './dbLifecycleManager';
 import {resolveInitialContactIdentity} from './ledgerContactBootstrapService';
+import {readLedgerContacts as readStoredLedgerContacts} from './ledgerContactStore';
 
 const PENDING_CHAT_NAV_KEY = 'pendingChatNavigation';
 const PENDING_CHAT_NAV_LAST_HANDLED_KEY = 'pendingChatNavigation:lastHandled';
-const LEDGER_CONTACTS_KEY = 'ledgerContacts';
 const NAV_DEDUPE_WINDOW_MS = 6000;
 const DEBUG_NOTIFICATION_ROUTER = false;
 const GENERIC_CONTACT_NAMES = new Set([
@@ -274,9 +274,7 @@ export const buildLedgerContactFromPendingChat = payload => {
 
 const readLedgerContacts = async () => {
   try {
-    const raw = await AsyncStorage.getItem(LEDGER_CONTACTS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return await readStoredLedgerContacts();
   } catch {
     return [];
   }

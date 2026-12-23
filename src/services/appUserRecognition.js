@@ -1,13 +1,11 @@
-const INSTALLED_STATE = 'installed';
-const UNINSTALLED_STATE = 'uninstalled';
+import {
+  normalizeInstallState as normalizeIdentityInstallState,
+  isInstalledAppUser as isIdentityInstalledAppUser,
+} from './ledgerChatIdentityService';
 
-export const normalizeInstallState = value => {
-  const state = String(value || INSTALLED_STATE).trim().toLowerCase();
-  return state === UNINSTALLED_STATE ? UNINSTALLED_STATE : INSTALLED_STATE;
-};
+export const normalizeInstallState = value => normalizeIdentityInstallState(value);
 
-export const isInstalledAppUser = user =>
-  normalizeInstallState(user?.appInstallState) !== UNINSTALLED_STATE;
+export const isInstalledAppUser = user => isIdentityInstalledAppUser(user);
 
 export const normalizePhoneForLookup = value => {
   if (!value) {

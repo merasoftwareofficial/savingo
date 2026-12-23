@@ -1,10 +1,25 @@
 import {open} from 'react-native-quick-sqlite';
+import {deleteLocalMedia} from './mediaStorageService';
 
 const DB_NAME = 'chatDB.db';
 
 let db = null;
+let isChatDbInitialized = false;
 
-const openChatDatabase = () => open({name: DB_NAME});
+const configureChatDatabasePragmas = database => {
+  try {
+    database.execute('PRAGMA journal_mode = WAL');
+    database.execute('PRAGMA synchronous = NORMAL');
+  } catch {
+    // Ignore PRAGMA failures on restricted or in-memory SQLite builds.
+  }
+};
+
+const openChatDatabase = () => {
+  const database = open({name: DB_NAME});
+  configureChatDatabasePragmas(database);
+  return database;
+};
 
 const resetClosedChatHandle = () => {
   if (!db) {
@@ -22,13 +37,7 @@ const resetClosedChatHandle = () => {
 // Get or create database connection
 const getDB = () => {
   if (db) {
-    try {
-      db.execute('SELECT 1');
-      return db;
-    } catch (error) {
-      console.warn('Chat database handle became stale, reopening:', error);
-      resetClosedChatHandle();
-    }
+    return db;
   }
   db = openChatDatabase();
   return db;
@@ -36,6 +45,7 @@ const getDB = () => {
 
 export const resetChatDatabaseConnection = () => {
   try {
+    isChatDbInitialized = false;
     resetClosedChatHandle();
   } catch (error) {
     console.warn('Failed to close chat database handle:', error);
@@ -46,6 +56,9 @@ export const resetChatDatabaseConnection = () => {
  * Initialize chat database with required tables
  */
 export const initChatDatabase = () => {
+  if (isChatDbInitialized && db) {
+    return;
+  }
   const database = getDB();
 
   // Create conversations table
@@ -77,9 +90,12 @@ export const initChatDatabase = () => {
       message_text TEXT,
       message_type TEXT DEFAULT 'text',
       image_uri TEXT,
+      media_duration_ms INTEGER DEFAULT 0,
+      media_size_bytes INTEGER DEFAULT 0,
       transaction_request_data TEXT,
       delivery_status TEXT DEFAULT 'pending',
       is_read INTEGER DEFAULT 0,
+      is_played INTEGER DEFAULT 0,
       is_deleted INTEGER DEFAULT 0,
       deleted_at INTEGER,
       edit_history TEXT,
@@ -90,6 +106,22 @@ export const initChatDatabase = () => {
   `);
 
   // Create user cache table
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN media_duration_ms INTEGER DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN media_size_bytes INTEGER DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN is_played INTEGER DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+
   database.execute(`
     CREATE TABLE IF NOT EXISTS user_cache (
       user_id TEXT PRIMARY KEY,
@@ -137,16 +169,41 @@ export const initChatDatabase = () => {
     // Ignore duplicate-column errors to keep init idempotent.
   }
 
-  // Performance indexes for fast timeline fetch and cleanup.
+  // Performance indexes for fast timeline fetch, status recovery, queues, and cleanup.
   database.execute(`
     CREATE INDEX IF NOT EXISTS idx_messages_conversation_time
     ON messages(conversation_id, timestamp DESC)
   `);
   database.execute(`
+    CREATE INDEX IF NOT EXISTS idx_messages_sender_status
+    ON messages(sender_id, delivery_status)
+  `);
+  database.execute(`
+    CREATE INDEX IF NOT EXISTS idx_messages_conv_read_recv
+    ON messages(conversation_id, is_read, receiver_id)
+  `);
+  database.execute(`
     CREATE INDEX IF NOT EXISTS idx_conversations_other_user
     ON conversations(other_user_id)
   `);
+  database.execute(`
+    CREATE INDEX IF NOT EXISTS idx_message_queue_message_id
+    ON message_queue(message_id)
+  `);
+  database.execute(`
+    CREATE INDEX IF NOT EXISTS idx_message_queue_next_retry
+    ON message_queue(next_retry_at)
+  `);
+  database.execute(`
+    CREATE INDEX IF NOT EXISTS idx_message_queue_conversation
+    ON message_queue(conversation_id)
+  `);
+  database.execute(`
+    CREATE INDEX IF NOT EXISTS idx_receipt_queue_owner_retry
+    ON receipt_queue(owner_uid, next_retry_at)
+  `);
 
+  isChatDbInitialized = true;
   console.log('Chat database initialized successfully');
 };
 
@@ -166,10 +223,28 @@ export const createConversation = (otherUserId, userData, currentUserId) => {
   const now = Date.now();
 
   database.execute(
-    `INSERT OR REPLACE INTO conversations
+    `INSERT INTO conversations
      (conversation_id, other_user_id, other_user_username, other_user_name,
       other_user_phone, other_user_photo, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(conversation_id) DO UPDATE SET
+       other_user_username = CASE
+         WHEN excluded.other_user_username <> '' THEN excluded.other_user_username
+         ELSE conversations.other_user_username
+       END,
+       other_user_name = CASE
+         WHEN excluded.other_user_name <> '' THEN excluded.other_user_name
+         ELSE conversations.other_user_name
+       END,
+       other_user_phone = CASE
+         WHEN excluded.other_user_phone <> '' THEN excluded.other_user_phone
+         ELSE conversations.other_user_phone
+       END,
+       other_user_photo = CASE
+         WHEN excluded.other_user_photo <> '' THEN excluded.other_user_photo
+         ELSE conversations.other_user_photo
+       END,
+       updated_at = excluded.updated_at`,
     [
       conversationId,
       otherUserId,
@@ -223,14 +298,31 @@ export const updateConversation = (conversationId, updates) => {
   const fields = [];
   const values = [];
 
+  const guardNewerTimestamp =
+    updates.onlyIfNewerTimestamp === true && updates.lastMessageTimestamp !== undefined;
+
   if (updates.lastMessageText !== undefined) {
-    fields.push('last_message_text = ?');
-    values.push(updates.lastMessageText);
+    if (guardNewerTimestamp) {
+      fields.push(
+        'last_message_text = CASE WHEN ? >= COALESCE(last_message_timestamp, 0) THEN ? ELSE last_message_text END',
+      );
+      values.push(updates.lastMessageTimestamp, updates.lastMessageText);
+    } else {
+      fields.push('last_message_text = ?');
+      values.push(updates.lastMessageText);
+    }
   }
 
   if (updates.lastMessageTimestamp !== undefined) {
-    fields.push('last_message_timestamp = ?');
-    values.push(updates.lastMessageTimestamp);
+    if (guardNewerTimestamp) {
+      fields.push(
+        'last_message_timestamp = CASE WHEN ? >= COALESCE(last_message_timestamp, 0) THEN ? ELSE last_message_timestamp END',
+      );
+      values.push(updates.lastMessageTimestamp, updates.lastMessageTimestamp);
+    } else {
+      fields.push('last_message_timestamp = ?');
+      values.push(updates.lastMessageTimestamp);
+    }
   }
 
   if (updates.unreadCount === 'INCREMENT') {
@@ -273,9 +365,9 @@ export const insertMessage = (messageData) => {
   database.execute(
     `INSERT INTO messages
      (message_id, conversation_id, sender_id, receiver_id, message_text,
-      message_type, image_uri, transaction_request_data, delivery_status,
-      is_read, timestamp, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      message_type, image_uri, media_duration_ms, media_size_bytes,
+      transaction_request_data, delivery_status, is_read, timestamp, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       messageId,
       messageData.conversationId,
@@ -284,6 +376,8 @@ export const insertMessage = (messageData) => {
       messageData.messageText || '',
       messageData.messageType || 'text',
       messageData.imageUri || null,
+      Number(messageData.mediaDurationMs) || 0,
+      Number(messageData.mediaSizeBytes) || 0,
       messageData.transactionRequestData || null,
       messageData.deliveryStatus || 'pending',
       messageData.isRead ? 1 : 0,
@@ -335,10 +429,28 @@ export const getMessages = (conversationId, limit = null, offset = 0) => {
   return result.rows?._array || [];
 };
 
-export const getMessagesPage = (conversationId, limit = 50, before = null) => {
+export const getMessagesPage = (
+  conversationId,
+  limit = 50,
+  before = null,
+  {after = null, inclusive = false} = {},
+) => {
   const database = getDB();
   const size = Math.max(1, Math.floor(Number(limit) || 50));
-  const cursorSql = before ? " AND (timestamp < ? OR (timestamp = ? AND ('msg-' || message_id) < ?))" : '';
+  if (after) {
+    const parameters = [conversationId, after.timestamp, after.timestamp, after.id, size];
+    const rows = database.execute(
+      `SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0
+       AND (timestamp > ? OR (timestamp = ? AND ('msg-' || message_id) > ?))
+       ORDER BY timestamp ASC, message_id ASC LIMIT ?`,
+      parameters,
+    ).rows?._array || [];
+    return rows.reverse();
+  }
+  const op = inclusive ? '<=' : '<';
+  const cursorSql = before
+    ? ` AND (timestamp < ? OR (timestamp = ? AND ('msg-' || message_id) ${op} ?))`
+    : '';
   const parameters = [conversationId];
   if (before) parameters.push(before.timestamp, before.timestamp, before.id);
   parameters.push(size);
@@ -363,6 +475,18 @@ export const updateMessageStatus = (messageId, status) => {
        ELSE 0 END <= ?`,
     [status, messageId, ranks[status]]
   );
+};
+
+export const markMessagePlayed = messageId => {
+  const id = String(messageId || '').trim();
+  if (!id) {
+    return false;
+  }
+  const res = getDB().execute(
+    'UPDATE messages SET is_played = 1 WHERE message_id = ? AND COALESCE(is_played, 0) = 0',
+    [id],
+  );
+  return Number(res?.rowsAffected || 0) > 0;
 };
 
 // Persist the message and its retry obligation together, before network I/O.
@@ -403,13 +527,21 @@ export const requeueOutgoingMessage = (messageId, receiverId, payload) => {
 
 export const saveIncomingMessage = (message, policy) => {
   const database = getDB();
+  const now = Date.now();
   database.execute('BEGIN IMMEDIATE TRANSACTION');
   try {
+    database.execute(
+      `INSERT OR IGNORE INTO conversations
+       (conversation_id, other_user_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?)`,
+      [message.conversationId, message.senderId, now, now],
+    );
     insertMessage(message);
     queueDeliveryReceipt(message.receiverId, message.senderId, message.messageId, policy.receiptStatus);
     updateConversation(message.conversationId, {
       lastMessageText: message.messageText,
       lastMessageTimestamp: message.timestamp,
+      onlyIfNewerTimestamp: true,
       unreadCount: policy.incrementUnread ? 'INCREMENT' : 0,
     });
     database.execute('COMMIT');
@@ -427,6 +559,24 @@ export const hasQueuedDeliveryWork = ownerUid => Boolean(
     [ownerUid, ownerUid],
   ).rows?._array?.length,
 );
+
+export const getNextDeliveryRetryAt = ownerUid => {
+  const row = getDB().execute(
+    `SELECT MIN(next_at) AS next_retry_at FROM (
+       SELECT COALESCE(q.next_retry_at, 0) AS next_at
+       FROM message_queue q JOIN messages m ON m.message_id = q.message_id
+       WHERE m.sender_id = ?
+       UNION ALL
+       SELECT COALESCE(next_retry_at, 0) AS next_at
+       FROM receipt_queue WHERE owner_uid = ?
+     )`,
+    [ownerUid, ownerUid],
+  ).rows?._array?.[0];
+  if (!row || row.next_retry_at === null || row.next_retry_at === undefined) {
+    return null;
+  }
+  return Number(row.next_retry_at) || 0;
+};
 
 export const queueDeliveryReceipt = (ownerUid, senderId, messageId, status) => {
   if (!ownerUid || !senderId || !messageId || !['delivered', 'read'].includes(status)) {
@@ -452,12 +602,21 @@ export const getPendingReceipts = ownerUid =>
   ).rows?._array || [];
 
 // messages is keyed by message_id; its implicit rowid is the stable page cursor.
-export const getMessagesAwaitingRead = (ownerUid, afterId = 0) =>
-  getDB().execute(
-    `SELECT rowid AS id, message_id, conversation_id FROM messages
-     WHERE sender_id = ? AND delivery_status <> 'read' AND rowid > ?
-     ORDER BY rowid LIMIT 100`, [ownerUid, afterId],
-  ).rows?._array || [];
+export const getMessagesAwaitingRead = (ownerUid, afterId = 0, options = {}) => {
+  const minTimestamp = Math.max(0, Number(options?.minTimestamp) || 0);
+  return (
+    getDB().execute(
+      `SELECT rowid AS id, message_id, conversation_id FROM messages
+       WHERE sender_id = ?
+         AND delivery_status IN ('sent', 'delivered')
+         AND COALESCE(is_deleted, 0) = 0
+         AND rowid > ?
+         AND timestamp >= ?
+       ORDER BY rowid LIMIT 100`,
+      [ownerUid, afterId, minTimestamp],
+    ).rows?._array || []
+  );
+};
 
 export const completeDeliveryReceipt = receipt => {
   // A delivered response must not delete a read receipt queued during the request.
@@ -579,18 +738,111 @@ export const deleteMessagesHard = (messageIds = []) => {
   }
 
   const database = getDB();
-  const placeholders = ids.map(() => '?').join(', ');
+  const CHUNK_SIZE = 500;
+  const mediaUris = [];
 
-  database.execute(
-    `DELETE FROM messages WHERE message_id IN (${placeholders})`,
-    ids
-  );
-  database.execute(
-    `DELETE FROM message_queue WHERE message_id IN (${placeholders})`,
-    ids
-  );
+  database.execute('BEGIN IMMEDIATE TRANSACTION');
+  try {
+    for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const mediaRows =
+        database.execute(
+          `SELECT image_uri FROM messages WHERE message_id IN (${placeholders}) AND image_uri IS NOT NULL AND image_uri != ''`,
+          chunk
+        ).rows?._array || [];
+      mediaRows.forEach(row => {
+        if (row?.image_uri) {
+          mediaUris.push(row.image_uri);
+        }
+      });
+
+      database.execute(
+        `DELETE FROM messages WHERE message_id IN (${placeholders})`,
+        chunk
+      );
+      database.execute(
+        `DELETE FROM message_queue WHERE message_id IN (${placeholders})`,
+        chunk
+      );
+      database.execute(
+        `DELETE FROM receipt_queue WHERE message_id IN (${placeholders})`,
+        chunk
+      );
+    }
+    database.execute('COMMIT');
+  } catch (error) {
+    database.execute('ROLLBACK');
+    throw error;
+  }
+
+  mediaUris.forEach(uri => {
+    void deleteLocalMedia(uri);
+  });
 
   return {deletedCount: ids.length};
+};
+
+/**
+ * Hard delete only messages owned by `senderId` within `conversationId` (used by chat_delete).
+ */
+export const deleteMessagesHardForSender = (conversationId, senderId, messageIds = []) => {
+  const cleanConvId = String(conversationId || '').trim();
+  const cleanSenderId = String(senderId || '').trim();
+  const ids = Array.from(
+    new Set(
+      (Array.isArray(messageIds) ? messageIds : [])
+        .map(item => String(item || '').trim())
+        .filter(Boolean),
+    ),
+  );
+  if (!cleanConvId || !cleanSenderId || !ids.length) {
+    return {deletedCount: 0, deletedIds: []};
+  }
+  const database = getDB();
+  const ownedIds = [];
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows =
+      database.execute(
+        `SELECT message_id FROM messages
+         WHERE conversation_id = ? AND sender_id = ? AND message_id IN (${placeholders})`,
+        [cleanConvId, cleanSenderId, ...chunk],
+      ).rows?._array || [];
+    rows.forEach(row => {
+      if (row?.message_id) {
+        ownedIds.push(row.message_id);
+      }
+    });
+  }
+  if (!ownedIds.length) {
+    return {deletedCount: 0, deletedIds: []};
+  }
+  const result = deleteMessagesHard(ownedIds);
+  return {deletedCount: result.deletedCount, deletedIds: ownedIds};
+};
+
+/**
+ * Recalculate conversations.unread_count from actual unread non-deleted messages.
+ */
+export const recalculateConversationUnreadCount = (conversationId, receiverId) => {
+  const cleanConvId = String(conversationId || '').trim();
+  const cleanReceiverId = String(receiverId || '').trim();
+  if (!cleanConvId || !cleanReceiverId) {
+    return 0;
+  }
+  const database = getDB();
+  const row =
+    database.execute(
+      `SELECT COUNT(*) AS count FROM messages
+       WHERE conversation_id = ? AND receiver_id = ? AND is_read = 0 AND COALESCE(is_deleted, 0) = 0`,
+      [cleanConvId, cleanReceiverId],
+    ).rows?._array?.[0] || {};
+  const unreadCount = Number(row.count) || 0;
+  updateConversation(cleanConvId, {unreadCount});
+  return unreadCount;
 };
 
 /**
@@ -760,6 +1012,8 @@ export const recoverOutgoingQueue = ownerUid => {
     senderId: row.sender_id, receiverId: row.receiver_id,
     messageText: row.message_text, messageType: row.message_type,
     imageUri: row.image_uri, transactionRequestData: row.transaction_request_data,
+    mediaDurationMs: Number(row.media_duration_ms) || 0,
+    mediaSizeBytes: Number(row.media_size_bytes) || 0,
     timestamp: row.timestamp,
   }));
 };
@@ -960,6 +1214,7 @@ export default {
   getMessages,
   getMessageById,
   updateMessageStatus,
+  markMessagePlayed,
   updateMessage,
   deleteMessage,
   deleteMessagesHard,

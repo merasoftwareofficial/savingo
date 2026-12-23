@@ -1,4 +1,4 @@
-import React from 'react';
+import React, {useEffect, useState} from 'react';
 import {Image, Text, TouchableOpacity, View} from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useTheme} from '../../context/ThemeContext';
@@ -15,6 +15,12 @@ const LedgerContactHeader = ({
   menuButtonRef,
 }) => {
   const {colors} = useTheme();
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [headerAvatarUri]);
+
   return (
   <>
     <TouchableOpacity style={styles.backButton} onPress={onBackPress}>
@@ -25,11 +31,12 @@ const LedgerContactHeader = ({
       activeOpacity={0.8}
       onPress={onProfilePress}>
       <View style={styles.headerAvatar}>
-        {headerAvatarUri ? (
+        {headerAvatarUri && !avatarFailed ? (
           <Image
             source={{uri: headerAvatarUri}}
             style={styles.headerAvatarImage}
             resizeMode="cover"
+            onError={() => setAvatarFailed(true)}
           />
         ) : (
           <Text style={styles.headerAvatarText}>{headerInitial}</Text>

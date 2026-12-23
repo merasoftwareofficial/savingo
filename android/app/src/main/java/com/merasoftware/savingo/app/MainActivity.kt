@@ -1,4 +1,4 @@
-﻿package com.merasoftware.savingo.app
+package com.merasoftware.savingo.app
 
 import android.content.Context
 import android.content.Intent
@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
+import androidx.activity.enableEdgeToEdge
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
@@ -42,6 +43,7 @@ class MainActivity : ReactActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     logStartup("onCreate.beforeSuper")
+    enableEdgeToEdge()
     super.onCreate(null)
     logStartup("onCreate.afterSuper")
     applySoftInputMode()

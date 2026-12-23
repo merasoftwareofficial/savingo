@@ -1,4 +1,4 @@
-﻿package com.merasoftware.savingo.app
+package com.merasoftware.savingo.app
 
 import android.app.Application
 import android.os.SystemClock
@@ -30,6 +30,7 @@ class MainApplication : Application(), ReactApplication {
             add(AccountShortcutPackage())
             add(ScheduledAlarmPackage())
             add(ChatDraftPackage())
+            add(VoiceNotePackage())
           }
 
       override fun getJSMainModuleName(): String = "index"

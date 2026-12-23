@@ -18,8 +18,10 @@ import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {spacing, fontSize, fontWeight, radius, typography} from '../utils/theme';
 import {
   getLatestBackupForCurrentUser,
+  getRestoreImpact,
   restoreBackupByIdFlow,
 } from '../services/backupService';
+import {formatRestoreWarning} from '../services/backupFiles';
 import TexturedSurface from './TexturedSurface';
 import ToggleSwitch from './ui/ToggleSwitch';
 import DropdownPopup from './ui/popups/DropdownPopup';
@@ -327,21 +329,9 @@ const Header = ({user}) => {
     showHeaderMenu();
   };
 
-  const executeRestoreLatestBackup = async () => {
+  const executeRestoreLatestBackup = async latest => {
     try {
-      const gate = await getBackupProfileGateState(user);
-      if (!gate.ready) {
-        setBackupGateMessage(gate.message || 'Complete profile setup to use backup and restore');
-        setBackupGateUser(gate.user || {});
-        setShowBackupGatePopup(true);
-        return;
-      }
       setRestoreRunning(true);
-      const {latest} = await getLatestBackupForCurrentUser();
-      if (!latest) {
-        themedAlert('No Backup Found', 'No backup available in Drive.');
-        return;
-      }
       await restoreBackupByIdFlow({fileId: latest.id});
       themedAlert('Restore Complete', 'Backup restored successfully.', [
         {
@@ -357,23 +347,46 @@ const Header = ({user}) => {
     }
   };
 
-  const handleRestoreLatestPress = () => {
+  // The backup is looked up first, so the confirmation can say what this
+  // phone would lose.
+  const handleRestoreLatestPress = async () => {
     if (restoreRunning) {
       return;
     }
     closeHeaderMenu();
-    themedAlert(
-      'Restore Backup',
-      'This will replace your current local data.',
-      [
-        {text: 'Cancel', style: 'cancel'},
-        {
-          text: 'Restore',
-          style: 'destructive',
-          onPress: executeRestoreLatestBackup,
-        },
-      ]
-    );
+    try {
+      const gate = await getBackupProfileGateState(user);
+      if (!gate.ready) {
+        setBackupGateMessage(gate.message || 'Complete profile setup to use backup and restore');
+        setBackupGateUser(gate.user || {});
+        setShowBackupGatePopup(true);
+        return;
+      }
+      setRestoreRunning(true);
+      const {latest} = await getLatestBackupForCurrentUser();
+      if (!latest) {
+        themedAlert('No Backup Found', 'No backup available in Drive.');
+        return;
+      }
+      const warning = formatRestoreWarning(await getRestoreImpact(latest));
+      themedAlert(
+        'Restore Backup',
+        warning,
+        [
+          {text: 'Cancel', style: 'cancel'},
+          {
+            text: 'Restore',
+            style: 'destructive',
+            onPress: () => executeRestoreLatestBackup(latest),
+          },
+        ]
+      );
+    } catch (error) {
+      console.error('Restore lookup failed:', error);
+      themedAlert('Restore Failed', 'Unable to restore backup.');
+    } finally {
+      setRestoreRunning(false);
+    }
   };
 
   const handleOpenUploadAccountSheet = () => {

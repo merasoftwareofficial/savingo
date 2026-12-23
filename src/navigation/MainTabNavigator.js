@@ -10,6 +10,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
+import {useIsFocused} from '@react-navigation/native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -40,6 +41,9 @@ import {getNotificationPermissionSnapshot} from '../services/chatNotificationV2S
 import notifee from '@notifee/react-native';
 import WelcomePopup from '../components/WelcomePopup';
 import IntroSlides from '../components/IntroSlides';
+import TabSwipeSurface from '../components/TabSwipeSurface';
+import TabSwipeHint from '../components/TabSwipeHint';
+import {getSwipeDestination, getTabSwipeHintKey} from '../utils/tabSwipe';
 import {
   WELCOME_KIND_DEV_NOTE,
   WELCOME_KIND_INTRO,
@@ -56,6 +60,22 @@ import {ensureLedgerFeatureDatabasesReady} from '../services/dbLifecycleManager'
 import {requiresProfileSetup} from '../utils/profileReadiness';
 
 const Tab = createBottomTabNavigator();
+
+const lightSlideStyle = ({current}) => ({
+  sceneStyle: {
+    // Hide inactive scenes at the endpoints without a visible cross-fade.
+    opacity: current.progress.interpolate({
+      inputRange: [-1, -0.999, 0, 0.999, 1],
+      outputRange: [0, 1, 1, 1, 0],
+      extrapolate: 'clamp',
+    }),
+    transform: [{translateX: current.progress.interpolate({
+      inputRange: [-1, 0, 1],
+      outputRange: [-18, 0, 18],
+      extrapolate: 'clamp',
+    })}],
+  },
+});
 
 // Icon + label renderers shared by every tab (pill behind the active icon).
 const tabVisuals = (icon, activeIcon, label) => ({
@@ -96,6 +116,11 @@ const MainTabNavigator = ({route, navigation}) => {
   // undefined = not decided yet, null = nothing to show this session.
   const [welcomeKind, setWelcomeKind] = useState(undefined);
   const [introVisible, setIntroVisible] = useState(false);
+  const isFocused = useIsFocused();
+  const [swipeHintPending, setSwipeHintPending] = useState(false);
+  const [swipeHintVisible, setSwipeHintVisible] = useState(false);
+  const [notificationBootstrapDone, setNotificationBootstrapDone] = useState(false);
+  const swipeHintKey = getTabSwipeHintKey(user?.firebaseUid || user?.id);
   const tabPressAtRef = useRef({});
   const ledgerPrewarmScheduledRef = useRef(false);
   const baseTabBarStyle = {
@@ -122,7 +147,7 @@ const MainTabNavigator = ({route, navigation}) => {
 
   useEffect(() => {
     // Ask for notifications only after the first-start intro is closed.
-    if (!isInitialTabReady || welcomeKind === undefined || welcomeKind === WELCOME_KIND_INTRO) {
+    if (!isInitialTabReady || welcomeKind !== null) {
       return;
     }
 
@@ -163,6 +188,8 @@ const MainTabNavigator = ({route, navigation}) => {
           }
         } catch (error) {
           console.error('Notification permission bootstrap failed:', error);
+        } finally {
+          if (isMounted) setNotificationBootstrapDone(true);
         }
       })();
     }, 700);
@@ -351,19 +378,38 @@ const MainTabNavigator = ({route, navigation}) => {
     markDefaultTabHintSeen();
   }, []);
 
-  // Long-press shortcut on a tab: same picker as Settings > Default Tab.
+  // Long-press or re-tap shortcut on a selected tab: same picker as Settings > Default Tab.
   const openDefaultTabShortcut = useCallback(() => {
     Vibration.vibrate(15);
     dismissDefaultTabHint();
     setDefaultTabSheetVisible(true);
   }, [dismissDefaultTabHint]);
 
+  const createTabListeners = useCallback(
+    tabName => ({navigation: tabNav}) => ({
+      tabPress: () => {
+        if (tabNav.isFocused()) {
+          openDefaultTabShortcut();
+        }
+        markTabPress(tabName);
+        setShowHeader(true);
+      },
+      tabLongPress: openDefaultTabShortcut,
+      focus: () => {
+        markTabFocus(tabName);
+        setShowHeader(true);
+        handleTabFocus(tabName);
+      },
+    }),
+    [handleTabFocus, markTabFocus, markTabPress, openDefaultTabShortcut],
+  );
+
   const getTabBadgeOptions = tabName => {
     const badge = getDefaultTabBadge(tabName, defaultTabPreference, activeTab);
-    return badge ? {tabBarBadge: badge, tabBarBadgeStyle: styles.defaultTabBadge} : {};
+    return {tabBarBadge: badge, tabBarBadgeStyle: styles.defaultTabBadge};
   };
 
-  // Hint arrow points at the tab that currently carries the badge.
+  // Point the shortcut hint at the fixed default or current Automatic tab.
   const getHintArrowLeft = () => {
     const badgedTab = resolveTabForPreference(defaultTabPreference, activeTab);
     const tabIndex = Math.max(0, HINT_TAB_ORDER.indexOf(badgedTab));
@@ -375,8 +421,72 @@ const MainTabNavigator = ({route, navigation}) => {
 
   const handleWelcomeDismiss = useCallback(() => {
     setWelcomePopupVisible(false);
+    setWelcomeKind(null);
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    setSwipeHintPending(false);
+    setSwipeHintVisible(false);
+    AsyncStorage.getItem(swipeHintKey).then(seen => {
+      if (!cancelled) setSwipeHintPending(seen !== 'true');
+    }).catch(error => console.error('Failed to read tab swipe hint:', error));
+    return () => {cancelled = true;};
+  }, [swipeHintKey]);
+
+  useEffect(() => {
+    if (!isInitialTabReady || !isFocused || !notificationBootstrapDone || welcomeKind !== null ||
+        introVisible || welcomePopupVisible || defaultTabSheetVisible || !swipeHintPending) {
+      return undefined;
+    }
+    const timer = setTimeout(() => setSwipeHintVisible(true), 1200);
+    return () => clearTimeout(timer);
+  }, [isInitialTabReady, isFocused, notificationBootstrapDone, welcomeKind, introVisible,
+    welcomePopupVisible, defaultTabSheetVisible, swipeHintPending]);
+
+  const markSwipeTutorialCompleted = useCallback(() => {
+    setSwipeHintPending(false);
+    void AsyncStorage.setItem(swipeHintKey, 'true')
+      .catch(error => console.error('Failed to save tab swipe hint:', error));
+  }, [swipeHintKey]);
+
+  useEffect(() => {
+    if (!isFocused && swipeHintVisible) {
+      setSwipeHintVisible(false);
+      markSwipeTutorialCompleted();
+    }
+  }, [isFocused, swipeHintVisible, markSwipeTutorialCompleted]);
+
+  useEffect(() => {
+    if (!swipeHintVisible) {
+      return undefined;
+    }
+    const dismissTimer = setTimeout(() => {
+      setSwipeHintVisible(false);
+      markSwipeTutorialCompleted();
+    }, 10000);
+    return () => clearTimeout(dismissTimer);
+  }, [swipeHintVisible, markSwipeTutorialCompleted]);
+
+  const renderSwipeScreen = useCallback(({children, navigation: tabNavigation, route: tabRoute}) => (
+    <TabSwipeSurface
+      enabled={isFocused && !introVisible && !welcomePopupVisible && !defaultTabSheetVisible}
+      onSwipe={dx => {
+        const destination = getSwipeDestination(tabRoute.name, dx);
+        if (!destination) return;
+        markTabPress(destination);
+        if (destination === 'More') {
+          navigation.navigate('MoreNative', {user});
+        } else {
+          tabNavigation.navigate(destination);
+        }
+        if (swipeHintPending) markSwipeTutorialCompleted();
+        setSwipeHintVisible(false);
+      }}>
+      {children}
+    </TabSwipeSurface>
+  ), [isFocused, introVisible, welcomePopupVisible, defaultTabSheetVisible, swipeHintPending,
+    markSwipeTutorialCompleted, markTabPress, navigation, user]);
 
   const tabBarBackground = useMemo(
     () => () => <View style={styles.tabBarSurface} />,
@@ -419,10 +529,14 @@ const MainTabNavigator = ({route, navigation}) => {
       ) : null}
       <Tab.Navigator
         initialRouteName={initialTab}
+        screenLayout={renderSwipeScreen}
         screenOptions={{
           headerShown: false,
           detachInactiveScreens: true,
           freezeOnBlur: true,
+          animation: 'shift',
+          sceneStyleInterpolator: lightSlideStyle,
+          transitionSpec: {animation: 'timing', config: {duration: 120}},
           tabBarActiveTintColor,
           tabBarInactiveTintColor,
           tabBarBackground,
@@ -436,18 +550,7 @@ const MainTabNavigator = ({route, navigation}) => {
             ...tabVisuals('bar-chart-outline', 'bar-chart', 'Dashboard'),
             ...getTabBadgeOptions('Dashboard'),
           }}
-          listeners={{
-            tabPress: () => {
-              markTabPress('Dashboard');
-              setShowHeader(true);
-            },
-            tabLongPress: openDefaultTabShortcut,
-            focus: () => {
-              markTabFocus('Dashboard');
-              setShowHeader(true);
-              handleTabFocus('Dashboard');
-            },
-          }}
+          listeners={createTabListeners('Dashboard')}
         />
         <Tab.Screen
           name="Accounts"
@@ -457,18 +560,7 @@ const MainTabNavigator = ({route, navigation}) => {
             ...tabVisuals('wallet-outline', 'wallet', 'Accounts'),
             ...getTabBadgeOptions('Accounts'),
           }}
-          listeners={{
-            tabPress: () => {
-              markTabPress('Accounts');
-              setShowHeader(true);
-            },
-            tabLongPress: openDefaultTabShortcut,
-            focus: () => {
-              markTabFocus('Accounts');
-              setShowHeader(true);
-              handleTabFocus('Accounts');
-            },
-          }}
+          listeners={createTabListeners('Accounts')}
         />
         <Tab.Screen
           name="Ledger"
@@ -477,18 +569,7 @@ const MainTabNavigator = ({route, navigation}) => {
             ...tabVisuals('chatbox-ellipses-outline', 'chatbox-ellipses', 'Ledger Talk'),
             ...getTabBadgeOptions('Ledger'),
           }}
-          listeners={{
-            tabPress: () => {
-              markTabPress('Ledger');
-              setShowHeader(true);
-            },
-            tabLongPress: openDefaultTabShortcut,
-            focus: () => {
-              markTabFocus('Ledger');
-              setShowHeader(true);
-              handleTabFocus('Ledger');
-            },
-          }}
+          listeners={createTabListeners('Ledger')}
         />
         <Tab.Screen
           name="More"
@@ -507,7 +588,7 @@ const MainTabNavigator = ({route, navigation}) => {
           })}
         />
       </Tab.Navigator>
-      {defaultTabHintVisible ? (
+      {defaultTabHintVisible && isFocused && welcomeKind === null && !swipeHintPending && !swipeHintVisible ? (
         <View
           style={[styles.defaultTabHint, {bottom: baseTabBarStyle.height + spacing.xs}]}
           pointerEvents="box-none">
@@ -527,6 +608,11 @@ const MainTabNavigator = ({route, navigation}) => {
             ]}
           />
         </View>
+      ) : null}
+      {swipeHintVisible && isFocused && welcomeKind === null && !defaultTabSheetVisible ? (
+        <TabSwipeHint
+          bottom={baseTabBarStyle.height + spacing.xs}
+        />
       ) : null}
       <DefaultTabSheet
         visible={defaultTabSheetVisible}

@@ -5,6 +5,7 @@ import {
   StyleSheet,
   ScrollView,
   TouchableOpacity,
+  DeviceEventEmitter,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -14,7 +15,7 @@ import ListRow from '../components/ui/ListRow';
 import SectionHeader from '../components/ui/SectionHeader';
 import {useTheme} from '../context/ThemeContext';
 import {useAppAlert} from '../context/AppAlertContext';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import BottomSheet from '../components/BottomSheet';
 import PageHeader from '../components/ui/PageHeader';
 import ToggleSwitch from '../components/ui/ToggleSwitch';
@@ -23,6 +24,7 @@ import {getStrictEcoSnapshot} from '../services/strictEcoService';
 import {runStrictEcoToggleFlow} from '../services/strictEcoCoordinator';
 import {resetDashboardData} from '../services/dashboardResetService';
 import {publishAccountsChanged} from '../services/accountsChangeBus';
+import {repairAndDiagnoseLedgerContacts} from '../services/ledgerContactStore';
 import {
   DEFAULT_TAB_FALLBACK,
   getDefaultTabLabel,
@@ -132,7 +134,7 @@ const SettingsScreen = ({navigation}) => {
     setMonthStartModalVisible(false);
     try {
       await AsyncStorage.setItem(MONTH_START_DAY_KEY, String(day));
-      queueBackupFromStorage();
+      markBackupDirty();
     } catch (error) {
       console.error('Failed to save month start day:', error);
     }
@@ -146,7 +148,7 @@ const SettingsScreen = ({navigation}) => {
         DASHBOARD_HIDE_SAVING_ACCOUNTS_KEY,
         nextValue ? '1' : '0',
       );
-      queueBackupFromStorage();
+      markBackupDirty();
       publishAccountsChanged({
         reason: 'dashboard-preferences-changed',
         changeTypes: ['preferences-changed'],
@@ -167,7 +169,7 @@ const SettingsScreen = ({navigation}) => {
         DASHBOARD_SHOW_SAVINGS_BALANCE_KEY,
         nextValue ? '1' : '0',
       );
-      queueBackupFromStorage();
+      markBackupDirty();
       publishAccountsChanged({
         reason: 'dashboard-preferences-changed',
         changeTypes: ['preferences-changed'],
@@ -200,7 +202,7 @@ const SettingsScreen = ({navigation}) => {
         setStrictEcoEnabled(Boolean(nextState?.enabled));
       },
       onPersistSuccess: () => {
-        queueBackupFromStorage();
+        markBackupDirty();
       },
     });
   };
@@ -287,6 +289,37 @@ const SettingsScreen = ({navigation}) => {
     }
   };
 
+  const [isRepairingLedger, setIsRepairingLedger] = React.useState(false);
+
+  const handleRepairLedgerData = React.useCallback(async () => {
+    if (isRepairingLedger) {
+      return;
+    }
+    setIsRepairingLedger(true);
+    try {
+      const result = await repairAndDiagnoseLedgerContacts();
+      if (result.changed) {
+        DeviceEventEmitter.emit('ledger:updated', {});
+        markBackupDirty();
+      }
+      const matchText = result.isMatched
+        ? 'Matched'
+        : `Mismatch (Summary ₹${result.summaryNetBalance} vs List ₹${result.listNetBalance})`;
+      themedAlert(
+        result.changed ? 'LedgerTalk Repair Complete' : 'LedgerTalk Data Healthy',
+        `Contacts: ${result.totalContacts}\n` +
+          `Remapped IDs: ${result.remapped}\n` +
+          `Recovered Contacts: ${result.recovered}\n` +
+          `Cleaned Ghosts: ${result.cleaned}\n` +
+          `Summary vs List: ${matchText}`,
+      );
+    } catch (error) {
+      themedAlert('Repair Failed', 'Unable to repair LedgerTalk data right now.');
+    } finally {
+      setIsRepairingLedger(false);
+    }
+  }, [isRepairingLedger, themedAlert]);
+
   return (
     <View style={styles.container}>
       <PageHeader title="Settings" onBackPress={() => navigation.goBack()} />
@@ -307,10 +340,20 @@ const SettingsScreen = ({navigation}) => {
           <ListRow
             icon="leaf-outline"
             title="Strict Eco system"
-            subtitle="Save battery and data in the background"
+            subtitle="Enforce balance checks; turn off for free flow"
+            divider
             trailing={
               <ToggleSwitch value={strictEcoEnabled} onValueChange={handleStrictEcoToggle} />
             }
+          />
+          <ListRow
+            icon="build-outline"
+            title="Repair LedgerTalk data"
+            subtitle="Fix missing contacts, names, and balance links"
+            value={isRepairingLedger ? 'Running...' : undefined}
+            chevron={!isRepairingLedger}
+            disabled={isRepairingLedger}
+            onPress={handleRepairLedgerData}
           />
         </Card>
 

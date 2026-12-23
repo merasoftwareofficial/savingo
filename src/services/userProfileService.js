@@ -1,5 +1,6 @@
 import auth from '@react-native-firebase/auth';
 import {cacheUserData, getCachedUser} from './chatDatabase';
+import {getAuthToken as getSharedAuthToken} from '../utils/tokenManager';
 
 // Backend API base URL
 const API_URL = 'https://account-android-app-backend.vercel.app/api';
@@ -30,7 +31,11 @@ const getAuthToken = async () => {
   if (!currentUser) {
     throw new Error('User not authenticated');
   }
-  return await currentUser.getIdToken();
+  const token = await getSharedAuthToken();
+  if (!token) {
+    throw new Error('Auth token unavailable');
+  }
+  return token;
 };
 
 /**

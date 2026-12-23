@@ -40,17 +40,9 @@ internal object ChatComposerStorage {
     val record = JSONObject().put("messageId", id).put("ownerId", owner)
       .put("receiverId", receiver).put("conversationId", conversation)
       .put("text", text).put("pressedAt", pressedAt)
-    // A failed disk write must leave the visible input untouched.
     val preferences = prefs(context)
-    val saved = preferences.edit().putString("send:$id", record.toString())
-      .putString(draftKey(owner, conversation), "").commit()
-    if (!saved) {
-      // SharedPreferences also mutates its memory cache on a failed commit.
-      // Do not allow that unaccepted snapshot to be replayed from the cache.
-      preferences.edit().remove("send:$id")
-        .putString(draftKey(owner, conversation), text).commit()
-      error("Composer storage write failed")
-    }
+    preferences.edit().putString("send:$id", record.toString())
+      .putString(draftKey(owner, conversation), "").apply()
     return id
   }
 
@@ -66,7 +58,7 @@ internal object ChatComposerStorage {
     val preferences = prefs(context)
     val raw = preferences.getString("send:$id", null) ?: return
     check(JSONObject(raw).getString("ownerId") == owner) { "Composer owner mismatch" }
-    check(preferences.edit().remove("send:$id").commit()) { "Composer acknowledgement failed" }
+    preferences.edit().remove("send:$id").apply()
   }
 
   fun hasPending(context: Context, id: String, owner: String): Boolean {

@@ -20,8 +20,12 @@ import {Picker} from '@react-native-picker/picker';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
-import RNFS from 'react-native-fs';
 import BsCashCoin from '../components/icons/BsCashCoin';
+import {
+  CHAT_IMAGES_DIR,
+  RECEIPTS_DIR,
+  saveLocalImage,
+} from '../services/mediaStorageService';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useToast} from '../hooks/useToast';
 import {useCurrencySymbol} from '../hooks/useCurrencySymbol';
@@ -210,7 +214,8 @@ const AmountEntryScreen = ({route, navigation}) => {
     String(account?.account_type || '').toLowerCase() === 'credit';
   const isSourceWithdrawViaExpensesFlow =
     isEarningWithdrawViaExpensesFlow || isCreditWithdrawViaExpensesFlow;
-  const showWithdrawCamera = (isWithdrawMode || isCreditMode) && !transferOnly;
+  const showWithdrawCamera =
+    (isWithdrawMode || isCreditMode || isLedgerFlow) && !transferOnly;
   const canShowTransferAction =
     !isCreditMode && !hideTransferAction && (!isExpenseAccount || transferOnly);
   const isLedgerCalculatorMode =
@@ -516,29 +521,17 @@ const AmountEntryScreen = ({route, navigation}) => {
     [showToast],
   );
 
-  const ensureReceiptsDir = useCallback(async () => {
-    const receiptsDir = `${RNFS.DocumentDirectoryPath}/receipts`;
-    const exists = await RNFS.exists(receiptsDir);
-    if (!exists) {
-      await RNFS.mkdir(receiptsDir);
-    }
-    return receiptsDir;
-  }, []);
-
   const persistReceiptImage = useCallback(
     async sourceUri => {
       if (!sourceUri) {
         return '';
       }
-      const sourcePath = stripFileScheme(sourceUri);
-      const extension = getFileExtension(sourcePath);
-      const receiptsDir = await ensureReceiptsDir();
-      const fileName = `receipt_${Date.now()}.${extension}`;
-      const destination = `${receiptsDir}/${fileName}`;
-      await RNFS.copyFile(sourcePath, destination);
-      return destination;
+      return saveLocalImage(sourceUri, {
+        folder: isLedgerFlow ? CHAT_IMAGES_DIR : RECEIPTS_DIR,
+        prefix: isLedgerFlow ? 'ledger_bill' : 'receipt',
+      });
     },
-    [ensureReceiptsDir],
+    [isLedgerFlow],
   );
 
   const pickReceipt = useCallback(
@@ -547,9 +540,9 @@ const AmountEntryScreen = ({route, navigation}) => {
         const pickerOptions = {
           mediaType: 'photo',
           selectionLimit: 1,
-          quality: 0.8,
-          maxWidth: 1600,
-          maxHeight: 1600,
+          quality: isLedgerFlow ? 0.7 : 0.8,
+          maxWidth: isLedgerFlow ? 1280 : 1600,
+          maxHeight: isLedgerFlow ? 1280 : 1600,
           saveToPhotos: false,
         };
         const result =
@@ -705,11 +698,22 @@ const AmountEntryScreen = ({route, navigation}) => {
     const strictEcoEnabled = await getStrictEcoEnabled();
 
     if (isLedgerFlow) {
+      let receiptPath = '';
+      if (withdrawReceiptUri) {
+        try {
+          receiptPath = await persistReceiptImage(withdrawReceiptUri);
+        } catch (error) {
+          console.error('Failed to save ledger receipt image:', error);
+          showToast('Failed to save bill photo.', 'error');
+          return;
+        }
+      }
       sendResultAndGoBack({
         resultId: Date.now(),
         action: ledgerAction,
         amount: parsedAmount,
         note: noteText,
+        imageUri: receiptPath,
         entryDateIso: entryDate?.toISOString?.() || null,
         contactRecordId: ledgerContactRecordId ? String(ledgerContactRecordId) : null,
       });
@@ -1926,52 +1930,63 @@ const AmountEntryScreen = ({route, navigation}) => {
               {paddingBottom: spacing.lg + insets.bottom},
             ]}
 >
+          {(isLedgerFlow || isWithdrawMode || isCreditMode) && showWithdrawCamera && !!withdrawReceiptUri && (
+            <View style={styles.attachmentHintRow}>
+              <Text style={styles.attachmentHintText}>Bill attached</Text>
+              <TouchableOpacity
+                style={styles.attachmentRemoveButton}
+                onPress={() => setWithdrawReceiptUri('')}>
+                <Icon name="close" size={14} color={colors.error} />
+              </TouchableOpacity>
+            </View>
+          )}
+          {(isLedgerFlow || isWithdrawMode || isCreditMode) && showWithdrawCamera && attachPanelVisible && (
+            <View style={styles.attachInlineWrap}>
+              <View style={styles.attachInlinePanel}>
+                <TouchableOpacity
+                  style={styles.attachInlineOption}
+                  activeOpacity={0.85}
+                  onPress={() => handleAttachSourceSelect('camera')}>
+                  <View style={[styles.attachInlineIconWrap, styles.attachInlineCameraBg]}>
+                    <Icon name="camera-outline" size={20} color={colors.text.primary} />
+                  </View>
+                  <Text style={styles.attachInlineText}>Camera</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.attachInlineOption}
+                  activeOpacity={0.85}
+                  onPress={() => handleAttachSourceSelect('gallery')}>
+                  <View style={[styles.attachInlineIconWrap, styles.attachInlineGalleryBg]}>
+                    <Icon name="images-outline" size={20} color={colors.success} />
+                  </View>
+                  <Text style={styles.attachInlineText}>Gallery</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
           {isLedgerFlow ? (
-            <CTAButton
-              label={ledgerAction === 'paid' ? 'Paid' : 'Get'}
-              kind="add"
-              iconName="checkmark"
-              compact
-              style={[styles.singleActionButton, styles.ctaFullWidth]}
-              textStyle={styles.addText}
-              onPress={() => handleSubmit('add')}
-            />
+            <View style={styles.withdrawMainActionWrap}>
+              <CTAButton
+                label={ledgerAction === 'paid' ? 'Paid' : 'Get'}
+                kind="add"
+                iconName="checkmark"
+                compact
+                style={styles.actionButton}
+                textStyle={styles.addText}
+                onPress={() => handleSubmit('add')}
+              />
+              <TouchableOpacity
+                style={styles.withdrawCameraButton}
+                onPress={openWithdrawCameraOptions}>
+                <Icon
+                  name="camera-outline"
+                  size={18}
+                  color={ledgerAction === 'get' ? colors.success : colors.error}
+                />
+              </TouchableOpacity>
+            </View>
           ) : isWithdrawMode || isCreditMode ? (
             <>
-              {showWithdrawCamera && !!withdrawReceiptUri && (
-                <View style={styles.attachmentHintRow}>
-                  <Text style={styles.attachmentHintText}>Bill attached</Text>
-                  <TouchableOpacity
-                    style={styles.attachmentRemoveButton}
-                    onPress={() => setWithdrawReceiptUri('')}>
-                    <Icon name="close" size={14} color={colors.error} />
-                  </TouchableOpacity>
-                </View>
-              )}
-              {showWithdrawCamera && attachPanelVisible && (
-                <View style={styles.attachInlineWrap}>
-                  <View style={styles.attachInlinePanel}>
-                    <TouchableOpacity
-                      style={styles.attachInlineOption}
-                      activeOpacity={0.85}
-                      onPress={() => handleAttachSourceSelect('camera')}>
-                      <View style={[styles.attachInlineIconWrap, styles.attachInlineCameraBg]}>
-                        <Icon name="camera-outline" size={20} color={colors.text.primary} />
-                      </View>
-                      <Text style={styles.attachInlineText}>Camera</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.attachInlineOption}
-                      activeOpacity={0.85}
-                      onPress={() => handleAttachSourceSelect('gallery')}>
-                      <View style={[styles.attachInlineIconWrap, styles.attachInlineGalleryBg]}>
-                        <Icon name="images-outline" size={20} color={colors.success} />
-                      </View>
-                      <Text style={styles.attachInlineText}>Gallery</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              )}
 
               <View style={styles.actionRow}>
                 {!transferOnly && (

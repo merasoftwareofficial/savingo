@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState, useCallback} from 'react';
+import React, {useEffect, useRef, useState, useCallback, useMemo} from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   TextInput,
   Animated,
   DeviceEventEmitter,
+  InteractionManager,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import MaterialIcon from 'react-native-vector-icons/MaterialIcons'; // For push-pin icon
@@ -22,7 +23,7 @@ import SectionHeader from '../components/ui/SectionHeader';
 import Skeleton from '../components/ui/Skeleton';
 import {useToast} from '../hooks/useToast';
 import {useCurrencySymbol} from '../hooks/useCurrencySymbol';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {
   getAllContactBalances,
   getLedgerStatistics,
@@ -32,16 +33,20 @@ import {
   deleteContactName,
   getLatestTransactionDateByContact,
   getLatestTransactionByContact,
+  readLedgerContactRows,
 } from '../services/ledgerDatabase';
 import {
-  createConversation,
-  getMessages,
   deleteConversationCascade,
   deleteConversationsByOtherUserId,
   getUnreadCountForOtherUserId,
   getCachedUser,
   getLatestMessagePerUser,
 } from '../services/chatDatabase';
+import {
+  clearContactScrollAnchor,
+  invalidateContactDetailCache,
+  invalidateContactIdentityCache,
+} from '../services/ledgerDetailCache';
 import {ensureLedgerFeatureDatabasesReady} from '../services/dbLifecycleManager';
 import TapEffect from '../components/ui/TapEffect';
 import SetupRequirePopup from '../components/setuprequirepopup';
@@ -61,17 +66,35 @@ import {
   normalizeLedgerContactIdentity,
 } from '../services/ledgerChatIdentityService';
 import {resolveInitialContactIdentity} from '../services/ledgerContactBootstrapService';
+import {
+  PLACEHOLDER_CONTACT_NAMES,
+  deleteLedgerContact,
+  readLedgerContacts,
+  readPinnedLedgerContactIds,
+  saveLedgerContacts,
+  selfHealLedgerContactsSync,
+  writePinnedLedgerContactIds,
+} from '../services/ledgerContactStore';
 
-const CONTACTS_STORAGE_KEY = 'ledgerContacts';
-const PINNED_CONTACT_IDS_STORAGE_KEY = 'pinnedLedgerContactIds';
 const LEDGER_CHAT_CACHE_PREFIX = 'ledgerChatCache:';
-const PLACEHOLDER_CONTACT_NAMES = new Set([
-  'contact',
-  'app user',
-  'unknown contact',
-  'unnamed contact',
-  'user',
-]);
+// The contact fields kept in the Ledger list (savedName lives in contact_names).
+const toStoredContact = contact => {
+  const phone = contact.phoneNumbers?.find(item => String(item.number || '').trim())?.number;
+  return {
+    recordID: contact.recordID,
+    displayName: contact.displayName || '',
+    givenName: contact.givenName || '',
+    familyName: contact.familyName || '',
+    phoneNumbers: phone ? [{number: phone}] : [],
+    isAppUser: contact.isAppUser === true || Number(contact.isAppUser) === 1 ? 1 : 0,
+    userId: String(contact.userId || '').trim(),
+    username: String(contact.username || '').trim(),
+    appInstallState: normalizeInstallState(contact.appInstallState),
+    addedAt: Math.max(0, Number(contact.addedAt) || 0),
+    lastChatActivityAt: Math.max(0, Number(contact.lastChatActivityAt) || 0),
+  };
+};
+
 const logLedgerScreenDiag = (stage, payload = {}) => {
   if (!__DEV__) {
     return;
@@ -89,6 +112,42 @@ const formatRelativeTime = ts => {
   const days = Math.floor(hrs / 24);
   if (days < 7) return `${days}d`;
   return `${Math.floor(days / 7)}w`;
+};
+
+const getActivityTimestampForContact = (contact, latestDates = {}) => {
+  const recordId = String(contact?.recordID || '');
+  const transactionAt = Math.max(0, Number(latestDates?.[recordId]) || 0);
+  const chatAt = Math.max(0, Number(contact?.lastChatActivityAt) || 0);
+  const addedAt = Math.max(0, Number(contact?.addedAt) || 0);
+  return Math.max(transactionAt, chatAt, addedAt);
+};
+
+// Pure helper for sorting contacts by pinned status & recent activity.
+const sortContactsByPinned = (contactsList, pinnedIds, latestDates = {}) => {
+  if (!contactsList || contactsList.length === 0) {
+    return [];
+  }
+  const pinnedOrder = new Map();
+  pinnedIds.forEach((id, index) => {
+    pinnedOrder.set(id, index);
+  });
+
+  const pinned = contactsList.filter(contact => pinnedOrder.has(contact.recordID));
+  const unpinned = contactsList.filter(contact => !pinnedOrder.has(contact.recordID));
+
+  pinned.sort((a, b) => pinnedOrder.get(a.recordID) - pinnedOrder.get(b.recordID));
+  unpinned.sort((a, b) => {
+    const dateA = getActivityTimestampForContact(a, latestDates);
+    const dateB = getActivityTimestampForContact(b, latestDates);
+    if (dateB !== dateA) {
+      return dateB - dateA;
+    }
+    const nameA = String(a?.savedName || a?.displayName || '').toLowerCase();
+    const nameB = String(b?.savedName || b?.displayName || '').toLowerCase();
+    return nameA.localeCompare(nameB);
+  });
+
+  return [...pinned, ...unpinned];
 };
 
 const LedgerScreen = ({navigation}) => {
@@ -121,21 +180,156 @@ const LedgerScreen = ({navigation}) => {
   const logLedgerPerf = useCallback((event, payload = {}) => {
     perfLog('ledger-screen', event, payload);
   }, []);
-  const [contacts, setContacts] = useState([]);
-  const [contactsHydrated, setContactsHydrated] = useState(false);
-  const [contactBalances, setContactBalances] = useState({});
-  const [overallBalance, setOverallBalance] = useState({
-    totalPaid: 0,
-    totalGet: 0,
-    netBalance: 0,
-  });
-  const [latestTransactionDates, setLatestTransactionDates] = useState({});
-  const hasStartupBalancesRefreshRun = useRef(false);
+  const ZERO_BALANCE = useMemo(() => Object.freeze({netBalance: 0}), []);
+  const initialListSnapshotRef = useRef(null);
+  if (!initialListSnapshotRef.current) {
+    try {
+      ensureLedgerFeatureDatabasesReady();
+      selfHealLedgerContactsSync();
+      const rows = readLedgerContactRows();
+      if (Array.isArray(rows) && rows.length > 0) {
+        const initialPinned = rows
+          .filter(row => row.pinOrder !== null)
+          .sort((a, b) => a.pinOrder - b.pinOrder)
+          .map(row => row.recordId);
+        const balances = getAllContactBalances();
+        const stats = getLedgerStatistics();
+        const latestDates = getLatestTransactionDateByContact();
+        const normalized = rows.map(row => {
+          const contact = row.data || {};
+          const canonicalIdentity = normalizeLedgerContactIdentity(contact);
+          const resolvedRecordId = canonicalIdentity.recordID || String(row.recordId || '').trim();
+          const rawName = String(contact.displayName || '').trim();
+          const displayName =
+            rawName && !PLACEHOLDER_CONTACT_NAMES.has(rawName.toLowerCase()) ? rawName : '';
+          const savedNameRaw = getContactName(resolvedRecordId);
+          const savedNameTrimmed = String(savedNameRaw || '').trim();
+          const savedName =
+            savedNameTrimmed && !PLACEHOLDER_CONTACT_NAMES.has(savedNameTrimmed.toLowerCase())
+              ? savedNameTrimmed
+              : null;
+          return {
+            ...contact,
+            recordID: resolvedRecordId,
+            displayName,
+            savedName,
+            isAppUser: canonicalIdentity.isAppUser,
+            userId: canonicalIdentity.userId,
+            username: canonicalIdentity.username,
+            appInstallState: canonicalIdentity.appInstallState,
+            addedAt: Math.max(0, Number(contact.addedAt) || 0),
+            lastChatActivityAt: Math.max(0, Number(contact.lastChatActivityAt) || 0),
+          };
+        });
+        const rowIdMatchedSet = new Set(
+          rows
+            .filter(row => {
+              const canonicalIdentity = normalizeLedgerContactIdentity(row.data || {});
+              const resolvedId = canonicalIdentity.recordID || String(row.recordId || '').trim();
+              return resolvedId && resolvedId === String(row.recordId || '').trim();
+            })
+            .map(row => String(row.recordId || '').trim()),
+        );
+        const sorted = sortContactsByPinned(normalized, initialPinned, latestDates);
+        const photoMap = {};
+        const nameMap = {};
+        const activityMap = {};
+        const unreadMap = {};
+        const chatMap = getLatestMessagePerUser();
+        const ledgerMap = getLatestTransactionByContact();
+        sorted.forEach(c => {
+          const isApp =
+            deriveIsAppUser({
+              userId: c.userId || c.firebaseUid,
+              appInstallState: c.appInstallState,
+            }) === 1;
+          const installed = normalizeInstallState(c.appInstallState) === 'installed';
+          if (isApp && installed && c.userId) {
+            const cached = getCachedUser(c.userId);
+            if (cached?.photo_url) photoMap[c.recordID] = cached.photo_url;
+            if (cached?.display_name) nameMap[c.recordID] = cached.display_name;
+          }
+          if (c.userId) {
+            unreadMap[c.recordID] = getUnreadCountForOtherUserId(c.userId);
+          }
+          const chatEntry = c.userId ? chatMap[c.userId] : null;
+          const ledgerEntry = ledgerMap[c.recordID];
+          const chatTs = chatEntry?.timestamp || 0;
+          const ledgerTs = ledgerEntry?.timestamp || 0;
+          if (chatEntry && ledgerEntry) {
+            activityMap[c.recordID] =
+              chatTs >= ledgerTs
+                ? {kind: 'chat', ...chatEntry, timestamp: chatTs}
+                : {kind: 'ledger', ...ledgerEntry};
+          } else if (chatEntry) {
+            activityMap[c.recordID] = {kind: 'chat', ...chatEntry, timestamp: chatTs};
+          } else if (ledgerEntry) {
+            activityMap[c.recordID] = {kind: 'ledger', ...ledgerEntry};
+          }
+        });
+        initialListSnapshotRef.current = {
+          hydrated: true,
+          contacts: sorted,
+          pinned: initialPinned,
+          balances,
+          stats,
+          latestDates,
+          photoMap,
+          nameMap,
+          activityMap,
+          unreadMap,
+          persistedContacts: new Map(
+            sorted
+              .filter(contact => rowIdMatchedSet.has(String(contact.recordID)))
+              .map(contact => [
+                String(contact.recordID),
+                JSON.stringify(toStoredContact(contact)),
+              ]),
+          ),
+          persistedPinned: JSON.stringify(initialPinned),
+        };
+      } else {
+        initialListSnapshotRef.current = {hydrated: false};
+      }
+    } catch (snapshotError) {
+      console.warn('LedgerScreen Frame-0 snapshot hydration failed:', snapshotError);
+      initialListSnapshotRef.current = {hydrated: false};
+    }
+  }
+  const initialListSnapshot = initialListSnapshotRef.current;
+  const [contacts, setContacts] = useState(() => initialListSnapshot.contacts || []);
+  const [contactsHydrated, setContactsHydrated] = useState(() => Boolean(initialListSnapshot.hydrated));
+  const [contactBalances, setContactBalances] = useState(() => initialListSnapshot.balances || {});
+  const [overallBalance, setOverallBalance] = useState(
+    () =>
+      initialListSnapshot.stats || {
+        totalPaid: 0,
+        totalGet: 0,
+        netBalance: 0,
+      },
+  );
+  const [latestTransactionDates, setLatestTransactionDates] = useState(
+    () => initialListSnapshot.latestDates || {},
+  );
+  const hasStartupBalancesRefreshRun = useRef(Boolean(initialListSnapshot.hydrated));
+  const persistedContactsRef = useRef(
+    initialListSnapshot.persistedContacts instanceof Map
+      ? initialListSnapshot.persistedContacts
+      : new Map(),
+  );
+  const persistedPinnedRef = useRef(
+    typeof initialListSnapshot.persistedPinned === 'string'
+      ? initialListSnapshot.persistedPinned
+      : null,
+  );
+  const skipInitialVisualMapsRef = useRef(Boolean(initialListSnapshot.hydrated));
+  const loadStoredDataRef = useRef(null);
+  const handleAddContactRef = useRef(null);
 
   // For context menu
   const [contextMenuVisible, setContextMenuVisible] = useState(false);
   const [selectedContact, setSelectedContact] = useState(null);
-  const [pinnedContactIds, setPinnedContactIds] = useState([]);
+  const [pinnedContactIds, setPinnedContactIds] = useState(() => initialListSnapshot.pinned || []);
   const overlayOpacity = useRef(new Animated.Value(0)).current;
   const contentTranslateY = useRef(new Animated.Value(300)).current;
 
@@ -146,9 +340,14 @@ const LedgerScreen = ({navigation}) => {
   const [originalContactName, setOriginalContactName] = useState('');
   const [showSetupRequiredPopup, setShowSetupRequiredPopup] = useState(false);
   const [setupPopupUser, setSetupPopupUser] = useState({});
-  const [contactPhotoURLs, setContactPhotoURLs] = useState({});
-  const [contactCachedNames, setContactCachedNames] = useState({});
-  const [contactLastActivity, setContactLastActivity] = useState({});
+  const [contactPhotoURLs, setContactPhotoURLs] = useState(() => initialListSnapshot.photoMap || {});
+  const [contactCachedNames, setContactCachedNames] = useState(() => initialListSnapshot.nameMap || {});
+  const [contactLastActivity, setContactLastActivity] = useState(
+    () => initialListSnapshot.activityMap || {},
+  );
+  const [contactUnreadCounts, setContactUnreadCounts] = useState(
+    () => initialListSnapshot.unreadMap || {},
+  );
 
   useEffect(() => {
     logLedgerPerf('screen-mounted');
@@ -190,28 +389,72 @@ const LedgerScreen = ({navigation}) => {
   }, [normalizeValidContactName]);
 
   useEffect(() => {
-    const sub = DeviceEventEmitter.addListener('ledger:addContact', (contact) => {
-      handleAddContact(contact);
+    const sub = DeviceEventEmitter.addListener('ledger:addContact', contact => {
+      handleAddContactRef.current?.(contact);
     });
     return () => {
       sub.remove();
     };
-  }, [handleAddContact]);
+  }, []);
 
+
+  const buildContactVisualMaps = useCallback(contactList => {
+    const photoMap = {};
+    const nameMap = {};
+    const activityMap = {};
+    const unreadMap = {};
+    const list = Array.isArray(contactList) ? contactList : [];
+    list.forEach(c => {
+      const isApp =
+        deriveIsAppUser({
+          userId: c.userId || c.firebaseUid,
+          appInstallState: c.appInstallState,
+        }) === 1;
+      const installed = normalizeInstallState(c.appInstallState) === 'installed';
+      if (isApp && installed && c.userId) {
+        const cached = getCachedUser(c.userId);
+        if (cached?.photo_url) {
+          photoMap[c.recordID] = cached.photo_url;
+        }
+        if (cached?.display_name) {
+          nameMap[c.recordID] = cached.display_name;
+        }
+      }
+      if (c.userId) {
+        unreadMap[c.recordID] = getUnreadCountForOtherUserId(c.userId);
+      }
+    });
+    try {
+      const chatMap = getLatestMessagePerUser();
+      const ledgerMap = getLatestTransactionByContact();
+      list.forEach(c => {
+        const chatEntry = c.userId ? chatMap[c.userId] : null;
+        const ledgerEntry = ledgerMap[c.recordID];
+        const chatTs = chatEntry?.timestamp || 0;
+        const ledgerTs = ledgerEntry?.timestamp || 0;
+        if (!chatEntry && !ledgerEntry) return;
+        if (chatEntry && ledgerEntry) {
+          if (chatTs >= ledgerTs) {
+            activityMap[c.recordID] = {kind: 'chat', ...chatEntry, timestamp: chatTs};
+          } else {
+            activityMap[c.recordID] = {kind: 'ledger', ...ledgerEntry};
+          }
+        } else if (chatEntry) {
+          activityMap[c.recordID] = {kind: 'chat', ...chatEntry, timestamp: chatTs};
+        } else if (ledgerEntry) {
+          activityMap[c.recordID] = {kind: 'ledger', ...ledgerEntry};
+        }
+      });
+    } catch (_) {}
+    return {photoMap, nameMap, activityMap, unreadMap};
+  }, []);
 
   useEffect(() => {
     const loadStoredData = async () => {
       const perf = createPerfTimer('ledger-screen', 'load-stored-data');
       try {
         ensureLedgerFeatureDatabasesReady();
-        const stored = await AsyncStorage.getItem(CONTACTS_STORAGE_KEY);
-        let storedContacts = [];
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) {
-            storedContacts = parsed;
-          }
-        }
+        const storedContacts = await readLedgerContacts();
         const normalizedStoredContacts = storedContacts.map(contact =>
           normalizeStoredContact(contact),
         );
@@ -235,33 +478,47 @@ const LedgerScreen = ({navigation}) => {
             return {...contact, savedName: null};
           }),
         );
-        setContacts(contactsWithNames);
-        const storedPinned = await AsyncStorage.getItem(PINNED_CONTACT_IDS_STORAGE_KEY);
-        if (storedPinned) {
-          const parsedPinned = JSON.parse(storedPinned);
-          if (Array.isArray(parsedPinned)) {
-            const reconciledIds = new Set(
-              contactsWithNames.map(contact => String(contact.recordID)),
-            );
-            setPinnedContactIds(
-              parsedPinned.filter(id => reconciledIds.has(String(id))),
-            );
-          } else {
-            setPinnedContactIds([]);
-          }
-        }
+        const storedPinned = await readPinnedLedgerContactIds();
+        const balances = getAllContactBalances();
+        const stats = getLedgerStatistics();
+        const latestDates = getLatestTransactionDateByContact();
+        const sortedContacts = sortContactsByPinned(contactsWithNames, storedPinned, latestDates);
+        const {photoMap, nameMap, activityMap, unreadMap} = buildContactVisualMaps(sortedContacts);
+
+        // What is stored now; later saves only write contacts that changed.
+        persistedContactsRef.current = new Map(
+          sortedContacts.map(contact => [
+            String(contact.recordID),
+            JSON.stringify(toStoredContact(contact)),
+          ]),
+        );
+        persistedPinnedRef.current = JSON.stringify(storedPinned);
+        hasStartupBalancesRefreshRun.current = true;
+        setContactBalances(balances);
+        setOverallBalance(stats);
+        setLatestTransactionDates(latestDates);
+        setContactPhotoURLs(photoMap);
+        setContactCachedNames(nameMap);
+        setContactLastActivity(activityMap);
+        setContactUnreadCounts(unreadMap);
+        setPinnedContactIds(storedPinned);
+        setContacts(sortedContacts);
+        setContactsHydrated(true);
         perf.end({
-          contactsCount: contactsWithNames.length,
+          contactsCount: sortedContacts.length,
         });
       } catch (error) {
+        // Stay unhydrated: nothing is saved from an empty list, and the next
+        // focus retries the load.
         console.error('Failed to load stored data:', error);
         perf.fail(error);
-      } finally {
-        setContactsHydrated(true);
       }
     };
-    loadStoredData();
-  }, [normalizeStoredContact, normalizeValidContactName]);
+    loadStoredDataRef.current = loadStoredData;
+    if (!initialListSnapshotRef.current?.hydrated) {
+      loadStoredData();
+    }
+  }, [buildContactVisualMaps, normalizeStoredContact, normalizeValidContactName]);
 
 
 
@@ -278,30 +535,19 @@ const LedgerScreen = ({navigation}) => {
     return fullName || contact.displayName || 'Unnamed Contact';
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = navigation.addListener('focus', async () => {
-      const perf = createPerfTimer('ledger-screen', 'focus-load-balances');
-      try {
-        await loadBalances();
-        perf.end();
-      } catch (error) {
-        perf.fail(error);
-      }
-    });
-    return unsubscribe;
-  }, [navigation, contacts, getContactDisplayName, chatStoreState.version]);
-
   const loadBalances = useCallback(async (contactsOverride) => {
     const perf = createPerfTimer('ledger-screen', 'load-balances');
     try {
-      const baseContacts = contactsOverride || contacts;
+      const baseContacts = Array.isArray(contactsOverride)
+        ? contactsOverride
+        : (await readLedgerContacts()).map(c => normalizeStoredContact(c));
       const balances = getAllContactBalances();
       setContactBalances(balances);
       const stats = getLedgerStatistics();
       setOverallBalance(stats);
       const latestDates = getLatestTransactionDateByContact();
       setLatestTransactionDates(latestDates);
-    
+
       // Fetch Names for current contacts to ensure display names are updated
       const contactsWithUpdatedNames = await Promise.all(
         baseContacts.map(async (contact) => {
@@ -309,9 +555,14 @@ const LedgerScreen = ({navigation}) => {
           return { ...contact, savedName: savedName || null };
         })
       );
-      setContacts(current =>
-        sortContactsByPinned(contactsWithUpdatedNames, pinnedContactIds, latestDates)
+      const sorted = sortContactsByPinned(contactsWithUpdatedNames, pinnedContactIds, latestDates);
+      persistedContactsRef.current = new Map(
+        sorted.map(c => [
+          String(c.recordID),
+          JSON.stringify(toStoredContact(c)),
+        ]),
       );
+      setContacts(sorted);
       perf.end({
         contactsCount: contactsWithUpdatedNames.length,
         balancesCount: Object.keys(balances || {}).length,
@@ -320,7 +571,40 @@ const LedgerScreen = ({navigation}) => {
       perf.fail(error);
       throw error;
     }
-  }, [contacts, pinnedContactIds]); // Add contacts to dependencies
+  }, [pinnedContactIds, normalizeStoredContact]);
+
+  useEffect(() => {
+    let focusTask = null;
+    const cancelFocusTask = () => {
+      if (focusTask && typeof focusTask.cancel === 'function') {
+        focusTask.cancel();
+      }
+      focusTask = null;
+    };
+    const unsubscribeFocus = navigation.addListener('focus', () => {
+      cancelFocusTask();
+      if (!contactsHydrated) {
+        loadStoredDataRef.current?.();
+        return;
+      }
+      focusTask = InteractionManager.runAfterInteractions(async () => {
+        focusTask = null;
+        const perf = createPerfTimer('ledger-screen', 'focus-load-balances');
+        try {
+          await loadBalances();
+          perf.end();
+        } catch (error) {
+          perf.fail(error);
+        }
+      });
+    });
+    const unsubscribeBlur = navigation.addListener('blur', cancelFocusTask);
+    return () => {
+      cancelFocusTask();
+      unsubscribeFocus();
+      unsubscribeBlur();
+    };
+  }, [navigation, contactsHydrated, loadBalances]);
 
   useEffect(() => {
     if (!contactsHydrated) {
@@ -334,41 +618,31 @@ const LedgerScreen = ({navigation}) => {
     }
 
     hasStartupBalancesRefreshRun.current = true;
-    loadBalances(contacts).catch(error => {
+    loadBalances().catch(error => {
       hasStartupBalancesRefreshRun.current = false;
       console.error('Failed to refresh startup ledger balances:', error);
     });
-  }, [contactsHydrated, contacts, navigation, loadBalances]);
+  }, [contactsHydrated, navigation, loadBalances]);
 
 
+  // Saves only contacts whose stored fields changed. Contacts missing from
+  // this screen's state are never removed from storage; Delete does that.
   useEffect(() => {
     const persistContacts = async () => {
       try {
-        const payload = contacts.map(contact => {
-          const phone = contact.phoneNumbers?.find(item =>
-            String(item.number || '').trim()
-          )?.number;
-          return {
-            recordID: contact.recordID,
-            displayName: contact.displayName || '',
-            givenName: contact.givenName || '',
-            familyName: contact.familyName || '',
-            phoneNumbers: phone ? [{number: phone}] : [],
-            isAppUser:
-              contact.isAppUser === true || Number(contact.isAppUser) === 1 ? 1 : 0,
-            userId: String(contact.userId || '').trim(),
-            username: String(contact.username || '').trim(),
-            appInstallState: normalizeInstallState(contact.appInstallState),
-            addedAt: Math.max(0, Number(contact.addedAt) || 0),
-            lastChatActivityAt: Math.max(0, Number(contact.lastChatActivityAt) || 0),
-            // Do not persist savedName, it's stored in DB
-          };
+        const changed = [];
+        contacts.forEach(contact => {
+          const stored = toStoredContact(contact);
+          const serialized = JSON.stringify(stored);
+          const key = String(stored.recordID);
+          if (persistedContactsRef.current.get(key) !== serialized) {
+            persistedContactsRef.current.set(key, serialized);
+            changed.push(stored);
+          }
         });
-        await AsyncStorage.setItem(
-          CONTACTS_STORAGE_KEY,
-          JSON.stringify(payload)
-        );
-        queueBackupFromStorage();
+        if (changed.length && (await saveLedgerContacts(changed))) {
+          markBackupDirty();
+        }
       } catch (error) {
         console.error('Failed to store contacts:', error);
       }
@@ -382,8 +656,13 @@ const LedgerScreen = ({navigation}) => {
     // Persist pinned IDs
     const persistPinnedIds = async () => {
       try {
-        await AsyncStorage.setItem(PINNED_CONTACT_IDS_STORAGE_KEY, JSON.stringify(pinnedContactIds));
-        queueBackupFromStorage();
+        const serialized = JSON.stringify(pinnedContactIds);
+        if (persistedPinnedRef.current === serialized) {
+          return;
+        }
+        persistedPinnedRef.current = serialized;
+        await writePinnedLedgerContactIds(pinnedContactIds);
+        markBackupDirty();
       } catch (error) {
         console.error('Failed to save pinned contact IDs:', error);
       }
@@ -457,79 +736,64 @@ const LedgerScreen = ({navigation}) => {
       lastChatActivityAt: Math.max(0, Number(normalizedContact?.lastChatActivityAt) || 0),
     };
 
-    let nextContacts = null;
-    let persistedContact = contactWithName;
-    setContacts(prev => {
-      const incomingId = String(normalizedContact.recordID);
-      const incomingUserId = String(normalizedContact.userId || '').trim();
-      const existingIndex = prev.findIndex(item => {
-        const byRecord = String(item.recordID) === incomingId;
-        if (byRecord) {
-          return true;
-        }
-        if (!incomingUserId) {
-          return false;
-        }
-        return String(item.userId || '').trim() === incomingUserId;
-      });
-      if (existingIndex >= 0) {
-        const existing = prev[existingIndex];
-        const existingAddedAt = Math.max(0, Number(existing?.addedAt) || 0);
-        const incomingAddedAt = Math.max(0, Number(normalizedContact?.addedAt) || 0);
-        const merged = {
-          ...existing,
-          ...normalizedContact,
-          savedName: normalizeValidContactName(existing.savedName) || displayName || null,
-          addedAt: normalizedContact.orderNeutralUpdate
-            ? existingAddedAt || incomingAddedAt
-            : Math.max(0, existingAddedAt, incomingAddedAt),
-          lastChatActivityAt: Math.max(
-            0,
-            Number(existing?.lastChatActivityAt) || 0,
-            Number(normalizedContact?.lastChatActivityAt) || 0,
-          ),
-          userId: String(existing.userId || normalizedContact.userId || '').trim(),
-          username: String(existing.username || normalizedContact.username || '').trim(),
-          appInstallState: mergeInstallState({
-            previousState: existing.appInstallState,
-            nextState: normalizedContact.appInstallState,
-            allowInstalledRecovery: normalizedContact.orderNeutralUpdate !== true,
-          }),
-        };
-        const mergedIdentity = normalizeLedgerContactIdentity(merged, {
-          previousInstallState: existing.appInstallState,
-          allowInstalledRecovery: normalizedContact.orderNeutralUpdate !== true,
-        });
-        merged.isAppUser = mergedIdentity.isAppUser;
-        merged.userId = mergedIdentity.userId;
-        merged.appInstallState = mergedIdentity.appInstallState;
-        persistedContact = merged;
-        logLedgerScreenDiag('MERGE_EXISTING', {
-          recordId: String(merged?.recordID || '').trim(),
-          userId: String(merged?.userId || '').trim(),
-          appInstallState: String(merged?.appInstallState || '').trim().toLowerCase(),
-          isAppUser: Number(merged?.isAppUser || 0),
-        });
-        const next = [...prev];
-        next[existingIndex] = merged;
-        const sorted = sortContactsByPinned(next, pinnedContactIds, latestTransactionDates);
-        nextContacts = sorted;
-        return sorted;
+    const currentStored = (await readLedgerContacts()).map(c => normalizeStoredContact(c));
+    const incomingId = String(normalizedContact.recordID);
+    const incomingUserId = String(normalizedContact.userId || '').trim();
+    const existing = currentStored.find(item => {
+      if (String(item.recordID) === incomingId) {
+        return true;
       }
-      persistedContact = contactWithName;
+      return Boolean(incomingUserId && String(item.userId || '').trim() === incomingUserId);
+    });
+
+    let persistedContact = contactWithName;
+    if (existing) {
+      const existingAddedAt = Math.max(0, Number(existing?.addedAt) || 0);
+      const incomingAddedAt = Math.max(0, Number(normalizedContact?.addedAt) || 0);
+      const merged = {
+        ...existing,
+        ...normalizedContact,
+        savedName: normalizeValidContactName(existing.savedName) || displayName || null,
+        addedAt: normalizedContact.orderNeutralUpdate
+          ? existingAddedAt || incomingAddedAt
+          : Math.max(0, existingAddedAt, incomingAddedAt),
+        lastChatActivityAt: Math.max(
+          0,
+          Number(existing?.lastChatActivityAt) || 0,
+          Number(normalizedContact?.lastChatActivityAt) || 0,
+        ),
+        userId: String(existing.userId || normalizedContact.userId || '').trim(),
+        username: String(existing.username || normalizedContact.username || '').trim(),
+        appInstallState: mergeInstallState({
+          previousState: existing.appInstallState,
+          nextState: normalizedContact.appInstallState,
+          allowInstalledRecovery: normalizedContact.orderNeutralUpdate !== true,
+        }),
+      };
+      const mergedIdentity = normalizeLedgerContactIdentity(merged, {
+        previousInstallState: existing.appInstallState,
+        allowInstalledRecovery: normalizedContact.orderNeutralUpdate !== true,
+      });
+      merged.isAppUser = mergedIdentity.isAppUser;
+      merged.userId = mergedIdentity.userId;
+      merged.appInstallState = mergedIdentity.appInstallState;
+      persistedContact = merged;
+      logLedgerScreenDiag('MERGE_EXISTING', {
+        recordId: String(merged?.recordID || '').trim(),
+        userId: String(merged?.userId || '').trim(),
+        appInstallState: String(merged?.appInstallState || '').trim().toLowerCase(),
+        isAppUser: Number(merged?.isAppUser || 0),
+      });
+    } else {
       logLedgerScreenDiag('MERGE_NEW', {
         recordId: String(contactWithName?.recordID || '').trim(),
         userId: String(contactWithName?.userId || '').trim(),
         appInstallState: String(contactWithName?.appInstallState || '').trim().toLowerCase(),
         isAppUser: Number(contactWithName?.isAppUser || 0),
       });
-      const next = [...prev, contactWithName];
-      const sorted = sortContactsByPinned(next, pinnedContactIds, latestTransactionDates);
-      nextContacts = sorted;
-      return sorted;
-    });
+    }
 
-    // Persist immediately so contact survives refresh
+    // Persist to SSOT store first, then reload authoritative full list
     try {
       const phone = normalizedContact.phoneNumbers?.find(item =>
         String(item.number || '').trim()
@@ -539,7 +803,7 @@ const LedgerScreen = ({navigation}) => {
         displayName: normalizeValidContactName(persistedContact.displayName),
         givenName: persistedContact.givenName || '',
         familyName: persistedContact.familyName || '',
-        phoneNumbers: phone ? [{number: phone}] : [],
+        phoneNumbers: phone ? [{number: phone}] : persistedContact.phoneNumbers || [],
         isAppUser:
           persistedContact.isAppUser === true || Number(persistedContact.isAppUser) === 1
             ? 1
@@ -550,25 +814,9 @@ const LedgerScreen = ({navigation}) => {
         addedAt: Math.max(0, Number(persistedContact?.addedAt) || 0),
         lastChatActivityAt: Math.max(0, Number(persistedContact?.lastChatActivityAt) || 0),
       };
-      const existingRaw = await AsyncStorage.getItem(CONTACTS_STORAGE_KEY);
-      const existing = existingRaw ? JSON.parse(existingRaw) : [];
-      const nextStored = Array.isArray(existing)
-        ? existing
-            .filter(item => {
-              if (String(item.recordID) === String(normalizedContact.recordID)) {
-                return false;
-              }
-              if (String(normalizedContact.userId || '').trim()) {
-                return (
-                  String(item.userId || '').trim() !== String(normalizedContact.userId || '').trim()
-                );
-              }
-              return true;
-            })
-            .concat(payload)
-        : [payload];
-      await AsyncStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(nextStored));
-      queueBackupFromStorage();
+      if (await saveLedgerContacts([payload])) {
+        markBackupDirty();
+      }
       logLedgerScreenDiag('PERSISTED_CONTACT', {
         recordId: String(payload?.recordID || '').trim(),
         userId: String(payload?.userId || '').trim(),
@@ -579,63 +827,25 @@ const LedgerScreen = ({navigation}) => {
       console.error('Failed to persist added contact:', error);
     }
 
-    await loadBalances(nextContacts || contacts);
+    await loadBalances();
     if (!normalizedContact?.silent) {
       showToast('Contact added successfully', 'success');
     }
   };
+  handleAddContactRef.current = handleAddContact;
 
   useEffect(() => {
-    const photoMap = {};
-    const nameMap = {};
-    contacts.forEach(c => {
-      const isApp =
-        deriveIsAppUser({
-          userId: c.userId || c.firebaseUid,
-          appInstallState: c.appInstallState,
-        }) === 1;
-      const installed = normalizeInstallState(c.appInstallState) === 'installed';
-      if (isApp && installed && c.userId) {
-        const cached = getCachedUser(c.userId);
-        if (cached?.photo_url) {
-          photoMap[c.recordID] = cached.photo_url;
-        }
-        if (cached?.display_name) {
-          nameMap[c.recordID] = cached.display_name;
-        }
-      }
-    });
+    if (skipInitialVisualMapsRef.current) {
+      skipInitialVisualMapsRef.current = false;
+      return;
+    }
+    const {photoMap, nameMap, activityMap, unreadMap} = buildContactVisualMaps(contacts);
     setContactPhotoURLs(photoMap);
     setContactCachedNames(nameMap);
-
-    // Load last activity (chat msg + ledger entry) per contact
-    try {
-      const chatMap = getLatestMessagePerUser();   // { userId: { text, timestamp, isOutgoing, deliveryStatus } }
-      const ledgerMap = getLatestTransactionByContact(); // { recordId: { amount, type, note, timestamp } }
-      const activityMap = {};
-      contacts.forEach(c => {
-        const chatEntry = c.userId ? chatMap[c.userId] : null;
-        const ledgerEntry = ledgerMap[c.recordID];
-        const chatTs = chatEntry?.timestamp || 0;
-        const ledgerTs = ledgerEntry?.timestamp || 0;
-        if (!chatEntry && !ledgerEntry) return;
-        if (chatEntry && ledgerEntry) {
-          // Dono hain — jo latest ho woh dikhao
-          if (chatTs >= ledgerTs) {
-            activityMap[c.recordID] = { kind: 'chat', ...chatEntry, timestamp: chatTs };
-          } else {
-            activityMap[c.recordID] = { kind: 'ledger', ...ledgerEntry };
-          }
-        } else if (chatEntry) {
-          activityMap[c.recordID] = { kind: 'chat', ...chatEntry, timestamp: chatTs };
-        } else if (ledgerEntry) {
-          activityMap[c.recordID] = { kind: 'ledger', ...ledgerEntry };
-        }
-      });
-      setContactLastActivity(activityMap);
-    } catch (_) {}
-    // chatStore version bumps on every chat update/receipt, so the last-message status stays in sync.
-  }, [contacts, chatStoreState.version]);
+    setContactLastActivity(activityMap);
+    setContactUnreadCounts(unreadMap);
+    // chatStore version bumps on every chat update/receipt, so the last-message status & unread badge stay in sync.
+  }, [buildContactVisualMaps, contacts, chatStoreState.version]);
 
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener('ledger:chatActivity', payload => {
@@ -687,58 +897,25 @@ const LedgerScreen = ({navigation}) => {
     };
   }, [pinnedContactIds, latestTransactionDates]);
 
-  const formatCurrency = amount => {
-    return `${currencySymbol}${Math.abs(amount).toLocaleString('en-IN')}`;
-  };
+  const formatCurrency = useCallback(
+    amount => `${currencySymbol}${Math.abs(amount).toLocaleString('en-IN')}`,
+    [currencySymbol],
+  );
 
-  const formatSignedBalance = amount => {
-    if (amount < 0) {
-      return `- ${formatCurrency(amount)}`;
-    }
-    return formatCurrency(amount);
-  };
+  const formatSignedBalance = useCallback(
+    amount => {
+      if (amount < 0) {
+        return `- ${formatCurrency(amount)}`;
+      }
+      return formatCurrency(amount);
+    },
+    [formatCurrency],
+  );
 
   const netOutstandingLabel = getLedgerNetOutstandingLabel(overallBalance.netBalance);
 
   const getPeerUserIdFromContact = contact => {
     return derivePeerUserId(contact);
-  };
-
-  const preloadContactChatIdentity = async contact => {
-    try {
-      const peerUserId = getPeerUserIdFromContact(contact);
-      if (!peerUserId) {
-        return;
-      }
-      const currentUserId = await AsyncStorage.getItem('firebaseUid');
-      if (!currentUserId) {
-        return;
-      }
-
-      const userPayload = {
-        userId: peerUserId,
-        firebaseUid: peerUserId,
-        displayName: contact.displayName || contact.savedName || 'Contact',
-      };
-      const convId = createConversation(peerUserId, userPayload, currentUserId);
-      // Warm local chat read so detail screen can render timeline immediately.
-      getMessages(convId, 50, 0);
-
-      const cachePayload = JSON.stringify({
-        userId: peerUserId,
-        firebaseUid: peerUserId,
-        displayName: userPayload.displayName,
-        conversationId: convId,
-      });
-      const cacheKeys = [String(contact.recordID || '').trim(), `app_${peerUserId}`]
-        .filter(Boolean)
-        .map(recordId => `${LEDGER_CHAT_CACHE_PREFIX}${recordId}`);
-      if (cacheKeys.length) {
-        await AsyncStorage.multiSet(cacheKeys.map(key => [key, cachePayload]));
-      }
-    } catch (error) {
-      console.error('Failed to preload chat identity for contact:', error);
-    }
   };
 
   const deleteContactChatData = async contact => {
@@ -788,43 +965,6 @@ const LedgerScreen = ({navigation}) => {
       console.error('Failed to delete chat data for contact:', error);
       throw error;
     }
-  };
-
-  const getActivityTimestampForContact = (contact, latestDates = {}) => {
-    const recordId = String(contact?.recordID || '');
-    const transactionAt = Math.max(0, Number(latestDates?.[recordId]) || 0);
-    const chatAt = Math.max(0, Number(contact?.lastChatActivityAt) || 0);
-    const addedAt = Math.max(0, Number(contact?.addedAt) || 0);
-    return Math.max(transactionAt, chatAt, addedAt);
-  };
-
-  // Helper function for sorting contacts by pinned status
-  const sortContactsByPinned = (contactsList, pinnedIds, latestDates = {}) => {
-    if (!contactsList || contactsList.length === 0) {
-      return [];
-    }
-    const pinnedOrder = new Map();
-    pinnedIds.forEach((id, index) => {
-      pinnedOrder.set(id, index);
-    });
-
-    const pinned = contactsList.filter(contact => pinnedOrder.has(contact.recordID));
-    const unpinned = contactsList.filter(contact => !pinnedOrder.has(contact.recordID));
-
-    pinned.sort((a, b) => pinnedOrder.get(a.recordID) - pinnedOrder.get(b.recordID));
-    // Sort unpinned contacts by most recent activity (chat/transaction/new-add), newest first.
-    unpinned.sort((a, b) => {
-        const dateA = getActivityTimestampForContact(a, latestDates);
-        const dateB = getActivityTimestampForContact(b, latestDates);
-        if (dateB !== dateA) {
-          return dateB - dateA;
-        }
-        const nameA = String(a?.savedName || a?.displayName || '').toLowerCase();
-        const nameB = String(b?.savedName || b?.displayName || '').toLowerCase();
-        return nameA.localeCompare(nameB);
-    });
-
-    return [...pinned, ...unpinned];
   };
 
   const openContextMenu = async (contact) => {
@@ -884,12 +1024,13 @@ const LedgerScreen = ({navigation}) => {
               // Delete from database
               await deleteContactAndTransactions(selectedContact.recordID);
               await deleteContactChatData(selectedContact);
-              // Remove from local contacts state
-              const nextContacts = contacts.filter(
-                c => c.recordID !== selectedContact.recordID
-              );
-              setContacts(nextContacts);
-              await loadBalances(nextContacts); // Refresh balances and stats, await it
+              await deleteLedgerContact(selectedContact.recordID);
+              invalidateContactDetailCache(selectedContact.recordID);
+              invalidateContactIdentityCache(selectedContact.recordID);
+              clearContactScrollAnchor(selectedContact.recordID);
+              persistedContactsRef.current.delete(String(selectedContact.recordID));
+              markBackupDirty();
+              await loadBalances(); // Refresh contacts, balances, and stats from SSOT
               closeContextMenu();
               showToast('Contact, transactions, and chat deleted.', 'success');
             } catch (error) {
@@ -926,11 +1067,9 @@ const LedgerScreen = ({navigation}) => {
     }
     try {
       await setContactName(renameContact.recordID, newName.trim());
-      // Update the savedName in the local contacts state
-      setContacts(prev => prev.map(c => 
-        c.recordID === renameContact.recordID ? { ...c, savedName: newName.trim() } : c
-      ));
-      await loadBalances(); // Refresh balances and stats
+      invalidateContactDetailCache(renameContact.recordID);
+      invalidateContactIdentityCache(renameContact.recordID);
+      await loadBalances(); // Refresh contacts, balances, and stats from SSOT
       closeRenameModal();
       themedAlert('Success', 'Contact renamed successfully.');
     } catch (error) {
@@ -955,67 +1094,100 @@ const LedgerScreen = ({navigation}) => {
   };
 
 
-  const renderContact = ({item, index}) => {
-    const unreadCount = getUnreadCountForOtherUserId(item?.userId);
-    const balance = contactBalances[item.recordID] || {netBalance: 0};
+  const handleContactPress = useCallback(
+    item => {
+      const tapAt = Date.now();
+      const perfTraceId = `${String(item?.recordID || 'unknown')}:${tapAt}`;
+      ledgerPerfLog('ledger-list:contact-tap', {
+        contactId: String(item?.recordID || ''),
+        perfTraceId,
+        tapAt,
+      });
+      navigation.navigate('LedgerContactDetail', {
+        contact: item,
+        perfTraceId,
+        tapAt,
+      });
+      ledgerPerfLog('ledger-list:navigate-called', {
+        contactId: String(item?.recordID || ''),
+        perfTraceId,
+        calledAt: Date.now(),
+      });
+    },
+    [navigation],
+  );
 
-    return (
-      <LedgerContactRow
-        item={item}
-        isFirst={index === 0}
-        isLast={index === contacts.length - 1}
-        styles={styles}
-        colors={colors}
-        photoUri={contactPhotoURLs[item.recordID]}
-        cachedApiName={String(contactCachedNames[item.recordID] || '').trim()}
-        lastActivity={contactLastActivity[item.recordID]}
-        unreadCount={unreadCount}
-        balance={balance}
-        isPinned={pinnedContactIds.includes(item.recordID)}
-        formatCurrency={formatCurrency}
-        formatRelativeTime={formatRelativeTime}
-        onPress={async () => {
-          preloadContactChatIdentity(item).catch(preloadError => {
-            console.error(
-              'Failed to preload contact chat identity before navigation:',
-              preloadError,
-            );
-          });
-          const tapAt = Date.now();
-          const perfTraceId = `${String(item?.recordID || 'unknown')}:${tapAt}`;
-          ledgerPerfLog('ledger-list:contact-tap', {
-            contactId: String(item?.recordID || ''),
-            perfTraceId,
-            tapAt,
-          });
-          let navigationContact = item;
-          try {
-            const resolvedContact = await resolveInitialContactIdentity({
-              contact: item,
-              recordID: String(item?.recordID || '').trim(),
-              userId: String(item?.userId || item?.firebaseUid || '').trim(),
-            });
-            if (resolvedContact && typeof resolvedContact === 'object') {
-              navigationContact = resolvedContact;
-            }
-          } catch (identityError) {
-            console.error('Failed to bootstrap ledger contact before navigation:', identityError);
-          }
-          navigation.navigate('LedgerContactDetail', {
-            contact: navigationContact,
-            perfTraceId,
-            tapAt,
-          });
-          ledgerPerfLog('ledger-list:navigate-called', {
-            contactId: String(item?.recordID || ''),
-            perfTraceId,
-            calledAt: Date.now(),
-          });
-        }}
-        onLongPress={() => openContextMenu(item)}
-      />
-    );
-  };
+  const openContextMenuRef = useRef(null);
+  openContextMenuRef.current = openContextMenu;
+
+  const handleContactLongPress = useCallback(item => {
+    openContextMenuRef.current?.(item);
+  }, []);
+
+  const pinnedSet = useMemo(() => new Set(pinnedContactIds), [pinnedContactIds]);
+
+  const listExtraData = useMemo(
+    () => ({
+      contactPhotoURLs,
+      contactCachedNames,
+      contactLastActivity,
+      contactUnreadCounts,
+      contactBalances,
+      pinnedContactIds,
+    }),
+    [
+      contactPhotoURLs,
+      contactCachedNames,
+      contactLastActivity,
+      contactUnreadCounts,
+      contactBalances,
+      pinnedContactIds,
+    ],
+  );
+
+  const keyExtractor = useCallback(item => String(item.recordID), []);
+
+  const renderContact = useCallback(
+    ({item, index}) => {
+      const unreadCount = Number(contactUnreadCounts[item.recordID]) || 0;
+      const balance = contactBalances[item.recordID] || ZERO_BALANCE;
+
+      return (
+        <LedgerContactRow
+          item={item}
+          isFirst={index === 0}
+          isLast={index === contacts.length - 1}
+          styles={styles}
+          colors={colors}
+          photoUri={contactPhotoURLs[item.recordID]}
+          cachedApiName={String(contactCachedNames[item.recordID] || '').trim()}
+          lastActivity={contactLastActivity[item.recordID]}
+          unreadCount={unreadCount}
+          balance={balance}
+          isPinned={pinnedSet.has(item.recordID)}
+          formatCurrency={formatCurrency}
+          formatRelativeTime={formatRelativeTime}
+          onPress={handleContactPress}
+          onLongPress={handleContactLongPress}
+        />
+      );
+    },
+    [
+      ZERO_BALANCE,
+      colors,
+      contactBalances,
+      contactCachedNames,
+      contactLastActivity,
+      contactPhotoURLs,
+      contactUnreadCounts,
+      contacts.length,
+      formatCurrency,
+      handleContactLongPress,
+      handleContactPress,
+      pinnedSet,
+      styles,
+    ],
+  );
 
   const getLatestLocalUser = async () => {
     try {
@@ -1110,9 +1282,9 @@ const LedgerScreen = ({navigation}) => {
           style={styles.contactsListWrapper}
           contentContainerStyle={styles.contactsListContentContainer}
           data={contactsHydrated ? contacts : []}
-          keyExtractor={item => String(item.recordID)}
+          keyExtractor={keyExtractor}
           renderItem={renderContact}
-          extraData={[contactPhotoURLs, contactCachedNames, contactLastActivity]}
+          extraData={listExtraData}
           ListHeaderComponent={renderLedgerListHeader}
           ListEmptyComponent={renderLedgerListEmpty}
           showsVerticalScrollIndicator={false}
@@ -1320,9 +1492,9 @@ const createStyles = colors => StyleSheet.create({
     overflow: 'hidden',
   },
   contactAvatarImage: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
   },
   contactAvatarText: {
     color: colors.onPrimary,

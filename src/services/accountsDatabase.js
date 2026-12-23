@@ -1,5 +1,5 @@
 import {deleteTransactionsByAccount} from './transactionsDatabase';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {
   getAccountsDbConnection,
   resetAccountsDbConnection,
@@ -270,12 +270,18 @@ const getDB = () => {
   return getAccountsDbConnection();
 };
 
+let isAccountsDbInitialized = false;
+
 export const resetAccountsDatabaseConnection = () => {
+  isAccountsDbInitialized = false;
   resetAccountsDbConnection();
 };
 
 // Initialize database and create tables
 export const initAccountsDatabase = () => {
+  if (isAccountsDbInitialized) {
+    return;
+  }
   try {
     const db = getDB();
 
@@ -371,6 +377,7 @@ export const initAccountsDatabase = () => {
       ensureDefaultCreditAccount(db);
     }
 
+    isAccountsDbInitialized = true;
     console.log('Accounts database initialized successfully');
   } catch (error) {
     console.error('Failed to initialize accounts database:', error);
@@ -423,7 +430,7 @@ export const createAccount = async (accountName, accountType, icon, iconColor, c
     }
 
     console.log('Account created successfully:', accountName);
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true, insertId: result.insertId};
   } catch (error) {
     console.error('Failed to create account:', error);
@@ -515,7 +522,7 @@ export const updateAccount = async (id, accountName, accountType) => {
     );
 
     console.log('Account updated successfully');
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to update account:', error);
@@ -534,7 +541,7 @@ export const deleteAccount = async (id) => {
     }
     db.execute('DELETE FROM accounts WHERE id = ?', [id]);
     console.log('Account deleted successfully');
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to delete account:', error);
@@ -552,7 +559,7 @@ export const renameAccount = async (id, newName) => {
       [newName.trim(), timestamp, id]
     );
     console.log('Account renamed successfully');
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to rename account:', error);
@@ -573,7 +580,7 @@ export const deleteAccountAndTransactions = async (id) => {
     await deleteTransactionsByAccount(id);
     await deleteAccount(id);
     console.log(`Account ${id} and all its transactions deleted successfully.`);
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error(`Failed to delete account ${id} and its transactions:`, error);
@@ -587,7 +594,7 @@ export const clearAllAccountsData = async () => {
     const db = getDB();
     db.execute('DELETE FROM accounts');
     console.log('All accounts data cleared successfully.');
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to clear all accounts data:', error);
@@ -606,7 +613,7 @@ export const updateAccountPersonalization = async (id, icon, iconColor) => {
       'UPDATE accounts SET icon = ?, icon_color = ?, updated_at = ? WHERE id = ?',
       [icon || null, iconColor || null, timestamp, id]
     );
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to update account personalization:', error);
@@ -623,7 +630,7 @@ export const updateCreditLimit = async (id, creditLimit) => {
       'UPDATE accounts SET credit_limit = ?, updated_at = ? WHERE id = ?',
       [creditLimit ?? 5000, timestamp, id]
     );
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to update credit limit:', error);
@@ -656,7 +663,7 @@ export const updateAccountSortIndex = async (id, sortIndex) => {
       sortIndex,
       id,
     ]);
-    queueBackupFromStorage();
+    markBackupDirty();
     return {success: true};
   } catch (error) {
     console.error('Failed to update account sort index:', error);

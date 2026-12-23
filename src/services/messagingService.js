@@ -4,17 +4,27 @@ import {deliveryFetch, deliveryRetryDelay} from './deliveryTransport';
 import {isComposerOwnerCurrent} from './chatComposerHandoff';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { chatStore } from '../context/ChatStore';
-import {DeviceEventEmitter, AppState, Platform} from 'react-native';
+import { getVerifiedAuthToken } from '../utils/tokenManager';
+import {DeviceEventEmitter, AppState, Platform, NativeModules} from 'react-native';
 import {
   initLedgerDatabase,
   createTransaction as createLedgerTransaction,
+  updateLedgerTransactionNoteByOriginKey,
+  deleteTransactionByOriginKey,
 } from './ledgerDatabase';
+import {
+  CHAT_IMAGES_DIR,
+  CHAT_VOICE_DIR,
+  downloadAndSaveMediaBlob,
+  guessMimeTypeFromPath,
+  uploadMediaBlob,
+} from './mediaStorageService';
 import {
   initChatDatabase,
   saveOutgoingMessage,
   requeueOutgoingMessage,
   saveIncomingMessage,
-  hasQueuedDeliveryWork,
+  getNextDeliveryRetryAt,
   removeMessageFromQueue,
   recoverOutgoingQueue,
   queueDeliveryReceipt,
@@ -27,6 +37,10 @@ import {
   incrementRetryCount,
   getMessageById,
   getMessagesAwaitingRead,
+  deleteMessagesHardForSender,
+  recalculateConversationUnreadCount,
+  getLatestConversationMessage,
+  updateConversation,
 } from './chatDatabase';
 import {upsertIncomingChatThreadNotification} from './chatNotificationV2Service';
 import {evaluateIncomingMessage} from './chatSystem';
@@ -41,6 +55,10 @@ import {
   normalizeInstallState,
 } from './ledgerChatIdentityService';
 import {resolveInitialContactIdentity} from './ledgerContactBootstrapService';
+import {
+  readLedgerContacts as readStoredLedgerContacts,
+  saveLedgerContacts,
+} from './ledgerContactStore';
 
 // Backend API base URL
 const API_URL = 'https://account-android-app-backend.vercel.app/api';
@@ -57,13 +75,18 @@ let receiptProcessingInFlight = false;
 let receiptDrainRequested = false;
 let deliveryRetryTimer = null;
 let inboxRecoveryInFlight = false;
+let lastInboxRecoveryAt = 0;
+const INBOX_RECOVERY_COOLDOWN_MS = 10_000;
+const STATUS_RECOVERY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_OUTBOX_RETRIES = 15;
+const PLACEHOLDER_MIGRATION_DONE_KEY = 'ledgerPlaceholderMigrationDone:v1';
+const inFlightIncomingMessageIds = new Set();
 const activeMessageSends = new Set();
 let chatDbInitialized = false;
 const processedIncomingMessageIds = new Set();
 const processedIncomingMessageIdQueue = [];
 const MAX_PROCESSED_INCOMING_IDS = 500;
 
-const LEDGER_CONTACTS_KEY = 'ledgerContacts';
 const PROCESSED_LEDGER_EVENTS_KEY = 'processedLedgerEvents:v1';
 const LEDGER_CHAT_CACHE_PREFIX = 'ledgerChatCache:';
 const LEDGER_SYNC_ALL_ENTRIES_PREFIX = 'ledgerSyncAllEntries:';
@@ -185,6 +208,8 @@ const applyIncomingChatMessage = async ({
   messageText = '',
   messageType = 'text',
   imageUri = null,
+  mediaDurationMs = 0,
+  mediaSizeBytes = 0,
   transactionRequestData = null,
   timestamp = Date.now(),
   skipNotification = false,
@@ -214,6 +239,8 @@ const applyIncomingChatMessage = async ({
     messageText,
     messageType,
     imageUri,
+    mediaDurationMs,
+    mediaSizeBytes,
     transactionRequestData,
     timestamp,
     deliveryStatus: 'delivered',
@@ -309,9 +336,9 @@ const getAuthToken = async (expectedOwner = null) => {
   }
   const owner = expectedOwner || currentUser.uid;
   if (!isComposerOwnerCurrent(owner)) throw new Error('Session changed');
-  const result = await currentUser.getIdTokenResult();
-  if (result.claims?.sub !== owner || !isComposerOwnerCurrent(owner)) throw new Error('Session changed');
-  return result.token;
+  const token = await getVerifiedAuthToken(owner);
+  if (!isComposerOwnerCurrent(owner)) throw new Error('Session changed');
+  return token;
 };
 
 const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -366,6 +393,8 @@ const syncFcmTokenToBackend = async (fcmToken, reason = 'unknown') => {
       fcmToken,
       reason,
       platform: Platform.OS,
+      // Lets the backend tell app versions apart (older builds send nothing).
+      appVersion: String(NativeModules?.VersionInfo?.versionName || '') || undefined,
     }),
   });
 
@@ -543,13 +572,16 @@ const buildReceiverUnavailableError = (message = 'Receiver unavailable', extra =
 // Android persistent background scheduling is integrated in the next stage.
 const scheduleDeliveryRetry = () => {
   if (deliveryRetryTimer || AppState.currentState !== 'active' || !auth().currentUser) return;
-  if (!hasQueuedDeliveryWork(auth().currentUser.uid)) return;
+  const uid = auth().currentUser.uid;
+  const nextAt = getNextDeliveryRetryAt(uid);
+  if (nextAt === null) return;
+  const delayMs = Math.max(10_000, Math.min(300_000, nextAt - Date.now()));
   deliveryRetryTimer = setTimeout(() => {
     deliveryRetryTimer = null;
     if (AppState.currentState !== 'active' || !auth().currentUser) return;
     void processPendingMessages().catch(error => console.error('Message retry failed:', error));
     void processPendingReceipts().catch(error => console.error('Receipt retry failed:', error));
-  }, 10000);
+  }, delayMs);
 };
 
 const transmitQueuedMessage = async (messageId, receiverId, payload, ownerUid) => {
@@ -570,10 +602,33 @@ const transmitQueuedMessage = async (messageId, receiverId, payload, ownerUid) =
     removeMessageFromQueue(messageId);
     return true;
   }
+  const normalizedMediaType = String(payload?.messageType || 'text').toLowerCase();
+  const resolvedMediaId = String(payload?.mediaId || messageId).trim();
+  if ((normalizedMediaType === 'image' || normalizedMediaType === 'voice') && payload?.imageUri) {
+    await uploadMediaBlob({
+      mediaId: resolvedMediaId,
+      storedPath: payload.imageUri,
+      receiverId,
+      conversationId: String(payload?.conversationId || ''),
+      mimeType:
+        payload?.mediaMimeType ||
+        guessMimeTypeFromPath(
+          payload.imageUri,
+          normalizedMediaType === 'voice' ? 'audio/ogg' : 'image/jpeg',
+        ),
+    });
+  }
   const {response, body} = await deliveryFetch(`${API_URL}/messages/send`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
-    body: JSON.stringify({...payload, receiverId, senderId: ownerUid, messageId, protocolVersion: 2}),
+    body: JSON.stringify({
+      ...payload,
+      mediaId: normalizedMediaType === 'text' ? '' : resolvedMediaId,
+      receiverId,
+      senderId: ownerUid,
+      messageId,
+      protocolVersion: 2,
+    }),
   });
   if (auth().currentUser?.uid !== ownerUid) throw new Error('Session changed');
   if (!response.ok && isExplicitReceiverUnavailable(body)) {
@@ -666,8 +721,18 @@ export const ensureValidFcmToken = async ({
 
   tokenHealInFlight = true;
   try {
+    // Fast-path: on background/app_active wakes, check recent sync meta BEFORE calling
+    // requestPermission() or getToken().
+    if (reason !== 'init') {
+      const meta = await getStoredSyncMeta();
+      if (meta.syncedToken && Date.now() - meta.syncedAt < FCM_SYNC_DEDUPE_WINDOW_MS) {
+        return meta.syncedToken;
+      }
+    }
+
     await messaging().requestPermission();
     let lastTokenError = null;
+    let obtainedLiveToken = false;
 
     const syncIfNeeded = async (candidateToken, sourceLabel) => {
       const fcmToken = String(candidateToken || '').trim();
@@ -720,6 +785,9 @@ export const ensureValidFcmToken = async ({
         );
         continue;
       }
+      if (token) {
+        obtainedLiveToken = true;
+      }
       if (await syncIfNeeded(token, `getToken:${i + 1}`)) {
         console.log('[FCM] live token fetched', {
           token: maskTokenForLog(token),
@@ -728,9 +796,14 @@ export const ensureValidFcmToken = async ({
         });
         return token;
       }
+      // Backend sync failed for a valid live token — do not hammer or rotate the token.
+      if (obtainedLiveToken) {
+        break;
+      }
     }
 
-    if (forceRotateIfNeeded) {
+    // Only rotate FCM token when getToken() itself failed — never destroy a valid token due to HTTP errors.
+    if (forceRotateIfNeeded && !obtainedLiveToken) {
       try {
         await messaging().deleteToken();
         await waitMs(1200);
@@ -833,6 +906,10 @@ export const syncPendingMessagesForConversation = async ({
         messageId,
         messageText,
         messageType: String(message?.messageType || 'text'),
+        mediaId: String(message?.mediaId || '').trim(),
+        mediaMimeType: String(message?.mediaMimeType || '').trim(),
+        mediaDurationMs: Number(message?.mediaDurationMs) || 0,
+        mediaSizeBytes: Number(message?.mediaSizeBytes) || 0,
         timestamp,
         skipNotification: true,
       });
@@ -860,18 +937,18 @@ export const syncPendingMessagesForConversation = async ({
  */
 const readLedgerContacts = async () => {
   try {
-    const raw = await AsyncStorage.getItem(LEDGER_CONTACTS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return await readStoredLedgerContacts();
   } catch (error) {
     console.error('Failed to read ledger contacts:', error);
     return [];
   }
 };
 
+// Merge-save through the Ledger list store: contacts are added or updated,
+// never removed, and an id change carries the contact's entries with it.
 const writeLedgerContacts = async contacts => {
   try {
-    await AsyncStorage.setItem(LEDGER_CONTACTS_KEY, JSON.stringify(contacts));
+    await saveLedgerContacts(contacts);
   } catch (error) {
     console.error('Failed to write ledger contacts:', error);
   }
@@ -1074,6 +1151,13 @@ const resolveNameFromDeviceContactsByPhones = async phoneCandidates => {
 };
 
 const migrateLedgerContactPlaceholders = async () => {
+  try {
+    if ((await AsyncStorage.getItem(PLACEHOLDER_MIGRATION_DONE_KEY)) === '1') {
+      return;
+    }
+  } catch {
+    // Continue migration if AsyncStorage read fails.
+  }
   const contacts = await readLedgerContacts();
   if (!Array.isArray(contacts) || contacts.length === 0) {
     return;
@@ -1133,6 +1217,7 @@ const migrateLedgerContactPlaceholders = async () => {
   if (changed) {
     await writeLedgerContacts(nextContacts);
   }
+  await AsyncStorage.setItem(PLACEHOLDER_MIGRATION_DONE_KEY, '1').catch(() => {});
 };
 
 const ensureConversationForLedgerEvent = async (
@@ -1202,20 +1287,9 @@ const upsertLedgerContactByUser = async (
   }
 
   const contacts = await readLedgerContacts();
-  const mappedRecordId = await findLedgerRecordIdFromChatCache(sourceId);
   const canonicalRecordId = 'app_' + sourceId;
   const targetRecordId = canonicalRecordId;
 
-  const existingIndex = contacts.findIndex(item => {
-    const sameUser = String(item?.userId || item?.firebaseUid || '').trim() === sourceId;
-    if (sameUser) {
-      return true;
-    }
-    const recordId = String(item?.recordID || '').trim();
-    return recordId === targetRecordId || (mappedRecordId && recordId === mappedRecordId);
-  });
-
-  const existing = existingIndex >= 0 ? contacts[existingIndex] : null;
   const optionPhones = Array.from(
     new Set(
       (Array.isArray(options?.phoneCandidates) ? options.phoneCandidates : [options?.senderPhone || ''])
@@ -1226,6 +1300,41 @@ const upsertLedgerContactByUser = async (
   const normalizedOptionPhones = optionPhones
     .map(phone => normalizePhoneForLookup(phone))
     .filter(Boolean);
+  const optionPhoneSet = new Set(normalizedOptionPhones);
+
+  let existingIndex = contacts.findIndex(item => {
+    const sameUser = String(item?.userId || item?.firebaseUid || '').trim() === sourceId;
+    if (sameUser) {
+      return true;
+    }
+    const recordId = String(item?.recordID || '').trim();
+    return recordId === targetRecordId;
+  });
+
+  if (existingIndex < 0) {
+    const mappedRecordId = await findLedgerRecordIdFromChatCache(sourceId);
+    if (mappedRecordId) {
+      existingIndex = contacts.findIndex(
+        item => String(item?.recordID || '').trim() === mappedRecordId,
+      );
+    }
+  }
+
+  if (existingIndex < 0 && optionPhoneSet.size > 0) {
+    existingIndex = contacts.findIndex(item => {
+      const existingUid = String(item?.userId || item?.firebaseUid || '').trim();
+      if (existingUid && existingUid !== sourceId) {
+        return false;
+      }
+      const phones = Array.isArray(item?.phoneNumbers) ? item.phoneNumbers : [];
+      return phones.some(entry => {
+        const normalized = normalizePhoneForLookup(entry?.number || entry);
+        return normalized && optionPhoneSet.has(normalized);
+      });
+    });
+  }
+
+  const existing = existingIndex >= 0 ? contacts[existingIndex] : null;
   const existingPhoneNumbers = Array.isArray(existing?.phoneNumbers)
     ? existing.phoneNumbers.filter(item => String(item?.number || '').trim())
     : [];
@@ -1239,9 +1348,10 @@ const upsertLedgerContactByUser = async (
 
   const existingValidName = normalizeValidContactName(existing?.displayName);
   const incomingValidName = normalizeValidContactName(sourceName);
-  const localDeviceName = await resolveNameFromDeviceContactsByPhones(
-    optionPhones,
-  );
+  const localDeviceName =
+    !existingValidName && optionPhones.length > 0
+      ? await resolveNameFromDeviceContactsByPhones(optionPhones)
+      : '';
   const chatCacheName = !existingValidName && !incomingValidName
     ? await resolveNameFromChatCache(existing || {recordID: targetRecordId, userId: sourceId})
     : '';
@@ -1427,22 +1537,37 @@ const handleLedgerEvent = async data => {
     return;
   }
 
+  const ledgerEventId = String(data?.eventId || '').trim();
+  const ackLedgerDelivery = async () => {
+    if (!ledgerEventId) {
+      return;
+    }
+    try {
+      await sendDeliveryReceipt(sourceUserId, ledgerEventId, 'delivered');
+    } catch {
+      // Delivery receipt queue retries automatically.
+    }
+  };
+
   if (!isOldEntriesSync && (await wasLedgerEventProcessed(idempotencyKey))) {
+    await ackLedgerDelivery();
     return;
   }
 
-  if (op !== 'create') {
+  if (op !== 'create' && op !== 'update' && op !== 'delete') {
     if (!isOldEntriesSync) {
       await markLedgerEventProcessed(idempotencyKey);
     }
+    await ackLedgerDelivery();
     return;
   }
 
   initLedgerDatabase();
 
   const amount = Math.abs(Number(data?.amount || 0));
-  if (!amount) {
+  if (op === 'create' && !amount) {
     await markLedgerEventProcessed(idempotencyKey);
+    await ackLedgerDelivery();
     return;
   }
 
@@ -1488,6 +1613,7 @@ const handleLedgerEvent = async data => {
     if (!isOldEntriesSync) {
       await markLedgerEventProcessed(idempotencyKey);
     }
+    await ackLedgerDelivery();
     console.log('[LEDGER_SYNC] Incoming ledger event skipped - disabled for contact', {
       contactRecordId,
       sourceUserId,
@@ -1515,18 +1641,40 @@ const handleLedgerEvent = async data => {
     String(canonicalOrigin?.canonicalOriginTxnId || originTxnId || '').trim();
   const sourceOriginKey = `${originSourceUserId}:${originTxnKey}`;
 
-  createLedgerTransaction(contactRecordId, amount, mirroredType, String(data?.note || ''), {
-    sourceUserId: originSourceUserId,
-    sourceOriginKey,
-    transactionDate: incomingTimestamp,
-    createdAt: createdAtTimestamp,
-    allowUpsertByOrigin: true,
-    syncTag: isManualSingleSync ? 'synced' : null,
-    editHistory: incomingEditHistory,
-  });
+  if (op === 'delete') {
+    deleteTransactionByOriginKey(sourceOriginKey);
+  } else if (op === 'update' && !amount) {
+    updateLedgerTransactionNoteByOriginKey(sourceOriginKey, String(data?.note || ''));
+  } else {
+    let incomingLedgerImageUri = '';
+    const incomingLedgerMediaId = String(data?.mediaId || '').trim();
+    if (incomingLedgerMediaId) {
+      try {
+        incomingLedgerImageUri = await downloadAndSaveMediaBlob({
+          mediaId: incomingLedgerMediaId,
+          mimeType: String(data?.mediaMimeType || 'image/jpeg'),
+          folder: CHAT_IMAGES_DIR,
+          prefix: 'ledger_bill',
+        });
+      } catch (err) {
+        console.warn('[LEDGER_SYNC] Failed to download ledger bill image:', err?.message || err);
+      }
+    }
+    createLedgerTransaction(contactRecordId, amount, mirroredType, String(data?.note || ''), {
+      sourceUserId: originSourceUserId,
+      sourceOriginKey,
+      transactionDate: incomingTimestamp,
+      createdAt: createdAtTimestamp,
+      allowUpsertByOrigin: true,
+      syncTag: isManualSingleSync ? 'synced' : null,
+      editHistory: incomingEditHistory,
+      imageUri: incomingLedgerImageUri,
+    });
+  }
   if (!isOldEntriesSync) {
     await markLedgerEventProcessed(idempotencyKey);
   }
+  await ackLedgerDelivery();
 
   DeviceEventEmitter.emit('ledger:updated', {
     contactRecordId,
@@ -1549,12 +1697,64 @@ export const handleIncomingMessage = async (remoteMessage) => {
 
     if (data.receiverId && data.receiverId !== auth().currentUser?.uid) return;
     if (data.type === 'delivery_sync') {
-      await recoverDeliveryInbox();
+      await recoverDeliveryInbox({force: true});
       return;
     }
 
     if (data.type === 'ledger_event') {
       await handleLedgerEvent(data);
+      return;
+    }
+
+    if (data.type === 'chat_delete') {
+      const conversationId = String(data?.conversationId || data?.conversation_id || '').trim();
+      const senderId = String(data?.senderId || data?.sender_id || '').trim();
+      const eventId = String(data?.eventId || data?.event_id || '').trim();
+      const receivingUid = auth().currentUser?.uid;
+      if (
+        !conversationId ||
+        !senderId ||
+        !receivingUid ||
+        senderId === receivingUid ||
+        !conversationId.split('_').includes(receivingUid)
+      ) {
+        return;
+      }
+      let messageIds = [];
+      try {
+        const rawIds = Array.isArray(data?.messageIds)
+          ? data.messageIds
+          : JSON.parse(String(data?.messageIds || '[]'));
+        messageIds = (Array.isArray(rawIds) ? rawIds : [])
+          .map(id => String(id || '').trim())
+          .filter(Boolean);
+      } catch (_) {
+        messageIds = [];
+      }
+      if (messageIds.length > 0) {
+        ensureChatDatabaseInitialized();
+        const deleteResult = deleteMessagesHardForSender(conversationId, senderId, messageIds);
+        if (deleteResult.deletedIds.length > 0) {
+          const latestMessage = getLatestConversationMessage(conversationId);
+          updateConversation(conversationId, {
+            lastMessageText: latestMessage?.message_text || '',
+            lastMessageTimestamp: latestMessage?.timestamp || 0,
+          });
+          recalculateConversationUnreadCount(conversationId, receivingUid);
+          emitIncomingChatUpdate({
+            type: 'chat_delete',
+            conversationId,
+            messageIds: deleteResult.deletedIds,
+          });
+          DeviceEventEmitter.emit('ledger:updated', {
+            conversationId,
+            reason: 'chat_delete',
+          });
+        }
+      }
+      if (eventId) {
+        void sendDeliveryReceipt(senderId, eventId, 'delivered');
+      }
       return;
     }
 
@@ -1631,6 +1831,11 @@ export const handleIncomingMessage = async (remoteMessage) => {
         ),
       });
 
+      if (inFlightIncomingMessageIds.has(messageId)) {
+        return;
+      }
+      inFlightIncomingMessageIds.add(messageId);
+      try {
       const existingMessage = getMessageById(messageId);
       if (existingMessage) {
         if (existingMessage.receiver_id === auth().currentUser?.uid) {
@@ -1643,6 +1848,23 @@ export const handleIncomingMessage = async (remoteMessage) => {
       const optimisticContactRecordId = String(
         payloadContactRecordId || `app_${senderId}`
       ).trim();
+      let resolvedIncomingImageUri = data.imageUri || data.image_uri || null;
+      const incomingMediaId = String(data?.mediaId || '').trim();
+      if ((messageType === 'image' || messageType === 'voice') && incomingMediaId) {
+        try {
+          resolvedIncomingImageUri = await downloadAndSaveMediaBlob({
+            mediaId: incomingMediaId,
+            mimeType: String(
+              data?.mediaMimeType || (messageType === 'voice' ? 'audio/ogg' : 'image/jpeg'),
+            ),
+            folder: messageType === 'voice' ? CHAT_VOICE_DIR : CHAT_IMAGES_DIR,
+            prefix: messageType === 'voice' ? 'voice' : 'chat_img',
+          });
+        } catch (err) {
+          console.warn('[CHAT_MEDIA] Failed to download incoming media, deferring delivery ack:', err?.message || err);
+          return;
+        }
+      }
       const incomingResult = await applyIncomingChatMessage({
         conversationId,
         senderId,
@@ -1652,7 +1874,9 @@ export const handleIncomingMessage = async (remoteMessage) => {
         messageId,
         messageText,
         messageType,
-        imageUri: data.imageUri || data.image_uri || null,
+        imageUri: resolvedIncomingImageUri,
+        mediaDurationMs: Number(data?.mediaDurationMs || 0),
+        mediaSizeBytes: Number(data?.mediaSizeBytes || 0),
         transactionRequestData: data.transactionRequestData || data.transaction_request_data || null,
         timestamp,
         data,
@@ -1671,6 +1895,9 @@ export const handleIncomingMessage = async (remoteMessage) => {
           userId: senderId,
           timestamp,
         });
+      }
+      } finally {
+        inFlightIncomingMessageIds.delete(messageId);
       }
 
       void (async () => {
@@ -1734,9 +1961,11 @@ export const handleIncomingMessage = async (remoteMessage) => {
 };
 
 // Recovery is owned by the account lifecycle, never by the currently open chat.
-export const recoverDeliveryInbox = async () => {
+export const recoverDeliveryInbox = async ({force = false} = {}) => {
   const uid = auth().currentUser?.uid;
   if (!uid || inboxRecoveryInFlight) return;
+  const now = Date.now();
+  if (!force && now - lastInboxRecoveryAt < INBOX_RECOVERY_COOLDOWN_MS) return;
   inboxRecoveryInFlight = true;
   try {
     ensureChatDatabaseInitialized();
@@ -1756,8 +1985,9 @@ export const recoverDeliveryInbox = async () => {
       cursor = body.nextCursor || '';
     } while (cursor && auth().currentUser?.uid === uid);
     let afterId = 0;
+    const statusMinTimestamp = Date.now() - STATUS_RECOVERY_MAX_AGE_MS;
     while (auth().currentUser?.uid === uid) {
-      const rows = getMessagesAwaitingRead(uid, afterId);
+      const rows = getMessagesAwaitingRead(uid, afterId, {minTimestamp: statusMinTimestamp});
       if (!rows.length) break;
       const {response, body} = await deliveryFetch(`${API_URL}/messages/statuses`, {
         method: 'POST', headers, body: JSON.stringify({messageIds: rows.map(row => row.message_id)}),
@@ -1776,6 +2006,7 @@ export const recoverDeliveryInbox = async () => {
       }
       afterId = rows[rows.length - 1].id;
     }
+    lastInboxRecoveryAt = Date.now();
   } finally {
     inboxRecoveryInFlight = false;
   }
@@ -1784,6 +2015,34 @@ export const recoverDeliveryInbox = async () => {
 /**
  * Send delivery receipt back to sender
  */
+const RECEIPT_BATCH_SIZE = 50;
+
+const processSingleReceiptsLegacy = async (receipts, ownerUid) => {
+  for (const receipt of receipts) {
+    if (auth().currentUser?.uid !== ownerUid) break;
+    try {
+      const token = await getAuthToken();
+      if (auth().currentUser?.uid !== ownerUid) break;
+      const {response, body} = await deliveryFetch(`${API_URL}/messages/delivery-receipt`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+        body: JSON.stringify({senderId: receipt.sender_id, messageId: receipt.message_id, status: receipt.status}),
+      });
+      if (!response.ok || body?.success !== true) {
+        if (response.status === 400 || response.status === 404) {
+          completeDeliveryReceipt(receipt);
+          continue;
+        }
+        throw new Error(`Receipt rejected: ${response.status}`);
+      }
+      if (auth().currentUser?.uid !== ownerUid) break;
+      completeDeliveryReceipt(receipt);
+    } catch {
+      deferDeliveryReceipt(receipt, deliveryRetryDelay(receipt.retry_count));
+    }
+  }
+};
+
 export const processPendingReceipts = async () => {
   const ownerUid = auth().currentUser?.uid;
   if (!ownerUid) return;
@@ -1795,26 +2054,45 @@ export const processPendingReceipts = async () => {
   try {
     ensureChatDatabaseInitialized();
     do {
-    receiptDrainRequested = false;
-    for (const receipt of getPendingReceipts(ownerUid)) {
-      if (auth().currentUser?.uid !== ownerUid) break;
-      try {
-        const token = await getAuthToken();
+      receiptDrainRequested = false;
+      const pending = getPendingReceipts(ownerUid);
+      for (let offset = 0; offset < pending.length; offset += RECEIPT_BATCH_SIZE) {
         if (auth().currentUser?.uid !== ownerUid) break;
-        const {response, body} = await deliveryFetch(`${API_URL}/messages/delivery-receipt`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
-          body: JSON.stringify({senderId: receipt.sender_id, messageId: receipt.message_id, status: receipt.status}),
-        });
-        if (!response.ok || body?.success !== true) throw new Error(`Receipt rejected: ${response.status}`);
-        if (auth().currentUser?.uid !== ownerUid) break;
-        completeDeliveryReceipt(receipt);
-      } catch (error) {
-        deferDeliveryReceipt(receipt, deliveryRetryDelay(receipt.retry_count));
+        const chunk = pending.slice(offset, offset + RECEIPT_BATCH_SIZE);
+        try {
+          const token = await getAuthToken();
+          if (auth().currentUser?.uid !== ownerUid) break;
+          const {response, body} = await deliveryFetch(`${API_URL}/messages/delivery-receipts/batch`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+            body: JSON.stringify({
+              receipts: chunk.map(item => ({messageId: item.message_id, status: item.status})),
+            }),
+          });
+          if (response.status === 404 && !Array.isArray(body?.results)) {
+            await processSingleReceiptsLegacy(chunk, ownerUid);
+            continue;
+          }
+          if (!response.ok || body?.success !== true || !Array.isArray(body?.results)) {
+            throw new Error(`Batch receipt rejected: ${response.status}`);
+          }
+          if (auth().currentUser?.uid !== ownerUid) break;
+          chunk.forEach((receipt, index) => {
+            const itemResult = body.results[index];
+            if (itemResult?.ok || itemResult?.code === 400 || itemResult?.code === 404) {
+              completeDeliveryReceipt(receipt);
+            } else {
+              deferDeliveryReceipt(receipt, deliveryRetryDelay(receipt.retry_count));
+            }
+          });
+        } catch {
+          chunk.forEach(receipt => {
+            deferDeliveryReceipt(receipt, deliveryRetryDelay(receipt.retry_count));
+          });
+        }
       }
-    }
-    // Drain further pages and read upgrades queued while a delivered request
-    // was in flight. Failed rows have a future retry date, so cannot spin here.
+      // Drain further pages and read upgrades queued while a delivered request
+      // was in flight. Failed rows have a future retry date, so cannot spin here.
     } while (auth().currentUser?.uid === ownerUid &&
       (receiptDrainRequested || getPendingReceipts(ownerUid).length > 0));
   } finally {
@@ -1874,7 +2152,17 @@ export const processPendingMessages = async () => {
         if (!sent) incrementRetryCount(item.queue_id, {delayMs: deliveryRetryDelay(item.retry_count)});
       } catch (error) {
         if (error?.code !== 'RECEIVER_UNAVAILABLE') {
-          incrementRetryCount(item.queue_id, {delayMs: deliveryRetryDelay(item.retry_count)});
+          const status = Number(error?.status || 0);
+          const isPermanent =
+            status === 400 ||
+            status === 404 ||
+            String(error?.message || '').includes('Local media file missing');
+          if (isPermanent || Number(item.retry_count || 0) + 1 >= MAX_OUTBOX_RETRIES) {
+            updateMessageStatus(item.message_id, 'failed');
+            removeMessageFromQueue(item.message_id);
+          } else {
+            incrementRetryCount(item.queue_id, {delayMs: deliveryRetryDelay(item.retry_count)});
+          }
         }
       } finally {
         activeMessageSends.delete(item.message_id);
@@ -1896,9 +2184,13 @@ export const setupNetworkListener = () => {
   networkListenerInitialized = true;
 
   const NetInfo = require('@react-native-community/netinfo');
+  let lastNetConnected = null;
 
   NetInfo.addEventListener(state => {
-    if (state.isConnected) {
+    const isConnected = Boolean(state?.isConnected);
+    const wasOffline = lastNetConnected === false;
+    lastNetConnected = isConnected;
+    if (isConnected && wasOffline) {
       void recoverDeliveryInbox().catch(error => console.error('Inbox recovery failed:', error));
       console.log('Online - processing pending messages');
       void processPendingMessages().catch(error => console.error('Message retry failed:', error));
@@ -1991,11 +2283,42 @@ export const initMessagingService = async () => {
   }
 };
 
+export const deleteMessagesForEveryone = async ({conversationId, receiverId, messageIds}) => {
+  const uid = auth().currentUser?.uid;
+  const cleanIds = Array.isArray(messageIds)
+    ? messageIds.map(id => String(id || '').trim()).filter(Boolean)
+    : [];
+  if (!uid || !conversationId || !receiverId || cleanIds.length === 0) {
+    throw new Error('Invalid delete-for-everyone parameters');
+  }
+  const token = await getAuthToken();
+  if (!token || auth().currentUser?.uid !== uid) {
+    throw new Error('Authentication required');
+  }
+  const {response, body} = await deliveryFetch(`${API_URL}/messages/delete-for-everyone`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      conversationId: String(conversationId),
+      receiverId: String(receiverId),
+      messageIds: cleanIds,
+    }),
+  });
+  if (!response.ok || body?.success !== true) {
+    throw new Error(body?.message || `Delete for everyone failed (${response.status})`);
+  }
+  return body;
+};
+
 export default {
   requestNotificationPermission,
   sendMessageToUser,
   handleIncomingMessage,
   sendDeliveryReceipt,
+  deleteMessagesForEveryone,
   setupFCMListeners,
   subscribeToIncomingMessages,
   processPendingMessages,

@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Keyboard, Platform} from 'react-native';
 import {spacing} from '../utils/theme';
 
@@ -31,6 +31,13 @@ const useChatComposerLayout = ({
       ? Math.max(chatComposerHeight, normalizedSoftInputHeight)
       : 0;
 
+  const softInputHeightRef = useRef(softInputHeight);
+  softInputHeightRef.current = softInputHeight;
+  const listKeyboardSpacerHeightRef = useRef(listKeyboardSpacerHeight);
+  listKeyboardSpacerHeightRef.current = listKeyboardSpacerHeight;
+  const shouldHideActionButtonsRef = useRef(shouldHideActionButtons);
+  shouldHideActionButtonsRef.current = shouldHideActionButtons;
+
   useEffect(() => {
     const onKeyboardDidShow = event => {
       if (Platform.OS === 'android') {
@@ -45,9 +52,9 @@ const useChatComposerLayout = ({
       }
       perfLog('keyboard:did-show', {
         height: keyboardHeight,
-        softInputHeight,
-        listKeyboardSpacerHeight,
-        shouldHideActionButtons,
+        softInputHeight: softInputHeightRef.current,
+        listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
+        shouldHideActionButtons: shouldHideActionButtonsRef.current,
         inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
       });
     };
@@ -55,16 +62,16 @@ const useChatComposerLayout = ({
     const onKeyboardDidHide = () => {
       if (Platform.OS === 'android') {
         const inputFocused = Boolean(chatInputRef.current?.isFocused?.());
-        if (!inputFocused || softInputHeight === 0) {
+        if (!inputFocused || softInputHeightRef.current === 0) {
           setSoftInputHeight(0);
           setShouldHideActionButtons(false);
         }
         return;
       }
       perfLog('keyboard:did-hide', {
-        softInputHeight,
-        listKeyboardSpacerHeight,
-        shouldHideActionButtons,
+        softInputHeight: softInputHeightRef.current,
+        listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
+        shouldHideActionButtons: shouldHideActionButtonsRef.current,
         inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
       });
       setSoftInputHeight(0);
@@ -77,13 +84,7 @@ const useChatComposerLayout = ({
       showSub.remove();
       hideSub.remove();
     };
-  }, [
-    chatInputRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+  }, [chatInputRef, perfLog]);
 
   useEffect(() => {
     perfLog('keyboard:spacer-state', {
@@ -132,67 +133,46 @@ const useChatComposerLayout = ({
         event?.nativeEvent?.softInputHeight || 0,
       );
       perfLog('avoidsoftinput:height-change', {
-        previousHeight: softInputHeight,
+        previousHeight: softInputHeightRef.current,
         nextHeight,
-        shouldHideActionButtons,
+        shouldHideActionButtons: shouldHideActionButtonsRef.current,
         inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
       });
       setSoftInputHeight(prev => (prev === nextHeight ? prev : nextHeight));
     },
-    [chatInputRef, perfLog, shouldHideActionButtons, softInputHeight],
+    [chatInputRef, perfLog],
   );
 
   const handleSoftInputShown = useCallback(() => {
     perfLog('avoidsoftinput:shown', {
-      softInputHeight,
-      listKeyboardSpacerHeight,
-      shouldHideActionButtons,
+      softInputHeight: softInputHeightRef.current,
+      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
+      shouldHideActionButtons: shouldHideActionButtonsRef.current,
       inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
-  }, [
-    chatInputRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+  }, [chatInputRef, perfLog]);
 
   const handleSoftInputHidden = useCallback(() => {
     perfLog('avoidsoftinput:hidden', {
-      softInputHeight,
-      listKeyboardSpacerHeight,
-      shouldHideActionButtons,
+      softInputHeight: softInputHeightRef.current,
+      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
+      shouldHideActionButtons: shouldHideActionButtonsRef.current,
       inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
     setSoftInputHeight(0);
     setShouldHideActionButtons(false);
-  }, [
-    chatInputRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+  }, [chatInputRef, perfLog]);
 
   const handleInputTouchStart = useCallback(() => {
     inputTapAtRef.current = Date.now();
     perfLog('chat-input:touch-start', {
-      shouldHideActionButtons,
-      softInputHeight,
-      listKeyboardSpacerHeight,
+      shouldHideActionButtons: shouldHideActionButtonsRef.current,
+      softInputHeight: softInputHeightRef.current,
+      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
       inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
-    if (!shouldHideActionButtons) {
-      setShouldHideActionButtons(true);
-    }
-  }, [
-    chatInputRef,
-    inputTapAtRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+    setShouldHideActionButtons(prev => (prev ? prev : true));
+  }, [chatInputRef, inputTapAtRef, perfLog]);
 
   const handleInputFocus = useCallback(() => {
     const sinceTouchMs = inputTapAtRef.current
@@ -200,38 +180,24 @@ const useChatComposerLayout = ({
       : null;
     perfLog('chat-input:focus', {
       sinceTouchMs,
-      shouldHideActionButtons,
-      softInputHeight,
-      listKeyboardSpacerHeight,
+      shouldHideActionButtons: shouldHideActionButtonsRef.current,
+      softInputHeight: softInputHeightRef.current,
+      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
       inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
-  }, [
-    chatInputRef,
-    inputTapAtRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+  }, [chatInputRef, inputTapAtRef, perfLog]);
 
   const handleInputBlur = useCallback(() => {
     perfLog('chat-input:blur', {
       sinceTouchMs: inputTapAtRef.current ? Date.now() - inputTapAtRef.current : null,
-      shouldHideActionButtons,
-      softInputHeight,
-      listKeyboardSpacerHeight,
+      shouldHideActionButtons: shouldHideActionButtonsRef.current,
+      softInputHeight: softInputHeightRef.current,
+      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
       inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
     setSoftInputHeight(0);
     setShouldHideActionButtons(false);
-  }, [
-    chatInputRef,
-    inputTapAtRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+  }, [chatInputRef, inputTapAtRef, perfLog]);
 
   return {
     chatComposerHeight,

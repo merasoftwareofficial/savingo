@@ -34,7 +34,7 @@ import {
   requestPhoneClaim,
 } from '../services/api';
 import {syncUserProfileToCloud} from '../services/userProfileService';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 import {COUNTRIES, countryToCurrency} from '../utils/countries';
 import CurrencyPickerModal, {CURRENCIES} from '../components/CurrencyPickerModal';
 import TexturedSurface from '../components/TexturedSurface';
@@ -553,7 +553,7 @@ const ProfileSettings = ({navigation, route}) => {
             email: localUpdatedUser.email || '',
             photoURL: localUpdatedUser.photoURL || '',
           }).catch(err => console.warn('[ProfileSettings] Cloud sync skipped:', err));
-          queueBackupFromStorage();
+          markBackupDirty();
         }
       })
       .catch(err => console.warn('[ProfileSettings] Backend sync failed (will retry later):', err));

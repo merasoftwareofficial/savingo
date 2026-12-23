@@ -17,6 +17,7 @@ const BackupRestoreSelect = ({
   placeholder = 'Select',
   options = [],
   disabled = false,
+  renderTrigger,
   onSelect,
 }) => {
   const {colors} = useTheme();
@@ -38,18 +39,24 @@ const BackupRestoreSelect = ({
 
   return (
     <View style={styles.root}>
-      <Text style={styles.label}>{label}</Text>
-      <TouchableOpacity
-        activeOpacity={0.85}
-        style={[styles.field, disabled && styles.fieldDisabled]}
-        onPress={handlePress}
-        disabled={disabled}>
-        <Text style={[styles.fieldText, !valueLabel && styles.placeholderText]}>
-          {valueLabel || placeholder}
-        </Text>
-        <Text style={styles.chevron}>⌄</Text>
-      </TouchableOpacity>
-      {helperText ? <Text style={styles.helperText}>{helperText}</Text> : null}
+      {renderTrigger ? (
+        renderTrigger({onPress: handlePress, disabled, valueLabel, placeholder})
+      ) : (
+        <>
+          <Text style={styles.label}>{label}</Text>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={[styles.field, disabled && styles.fieldDisabled]}
+            onPress={handlePress}
+            disabled={disabled}>
+            <Text style={[styles.fieldText, !valueLabel && styles.placeholderText]}>
+              {valueLabel || placeholder}
+            </Text>
+            <Text style={styles.chevron}>⌄</Text>
+          </TouchableOpacity>
+          {helperText ? <Text style={styles.helperText}>{helperText}</Text> : null}
+        </>
+      )}
 
       <Modal
         visible={open}

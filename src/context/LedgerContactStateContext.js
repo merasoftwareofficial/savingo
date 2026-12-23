@@ -1,5 +1,5 @@
 import React, {createContext, useContext, useReducer, useCallback, useEffect, useRef} from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import {updateLedgerContact} from '../services/ledgerContactStore';
 
 const LedgerContactStateContext = createContext();
 
@@ -112,26 +112,12 @@ export const LedgerContactStateProvider = ({children}) => {
     dispatch({type: ACTIONS.SET_PERSISTING, payload: true});
 
     try {
-      // Get all contacts from storage
-      const raw = await AsyncStorage.getItem('ledgerContacts');
-      const contacts = raw ? JSON.parse(raw) : [];
-
-      // Update with queued changes
-      state.persistenceQueue.forEach(queueItem => {
-        const contactIndex = contacts.findIndex(
-          contact => String(contact?.recordID || '').trim() === queueItem.contactId,
-        );
-
-        if (contactIndex >= 0) {
-          contacts[contactIndex] = {
-            ...contacts[contactIndex],
-            appInstallState: queueItem.appInstallState,
-          };
-        }
-      });
-
-      // Write to storage
-      await AsyncStorage.setItem('ledgerContacts', JSON.stringify(contacts));
+      // Update only the queued field of contacts already in the list.
+      for (const queueItem of state.persistenceQueue) {
+        await updateLedgerContact(queueItem.contactId, {
+          appInstallState: queueItem.appInstallState,
+        });
+      }
 
       // Clear queue on success
       state.persistenceQueue.forEach(queueItem => {

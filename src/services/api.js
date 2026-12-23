@@ -1,6 +1,5 @@
 import axios from 'axios';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { refreshToken, getFirebaseToken } from '../utils/tokenManager';
+import {refreshToken, getAuthToken} from '../utils/tokenManager';
 import {perfLog, perfNow} from '../utils/perfLogger';
 
 // Backend API base URL
@@ -22,8 +21,7 @@ api.interceptors.request.use(
       ...(config.metadata || {}),
       perfStartedAt: startedAt,
     };
-    // Get token from AsyncStorage
-    const token = await getFirebaseToken();
+    const token = await getAuthToken();
 
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
@@ -63,29 +61,14 @@ api.interceptors.response.use(
       message: String(error?.message || 'unknown'),
     });
 
-    // If token expired (401) and haven't retried yet
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    // Token rejected: retry once with a fresh one. A failed refresh only fails
+    // this request; local data is never cleared here (logout owns that).
+    if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
       originalRequest._retry = true;
-
-      try {
-        // Try to refresh token
-        const newToken = await refreshToken();
-
-        if (newToken) {
-          // Update request with new token
-          originalRequest.headers.Authorization = `Bearer ${newToken}`;
-          // Retry request
-          return api(originalRequest);
-        } else {
-          // Token refresh failed, clear data and logout
-          await AsyncStorage.clear();
-          // Navigate to login (will be handled by auth state listener)
-          return Promise.reject(error);
-        }
-      } catch (refreshError) {
-        // Token refresh failed
-        await AsyncStorage.clear();
-        return Promise.reject(refreshError);
+      const newToken = await refreshToken();
+      if (newToken) {
+        originalRequest.headers.Authorization = `Bearer ${newToken}`;
+        return api(originalRequest);
       }
     }
 

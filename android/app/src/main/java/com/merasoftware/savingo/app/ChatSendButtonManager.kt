@@ -4,6 +4,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
@@ -31,15 +33,42 @@ class ChatSendButton(context: ThemedReactContext) : View(context) {
   var activeColor = Color.BLACK
   var inactiveColor = Color.GRAY
   var glyph = ""
+  private val draftHandler = Handler(Looper.getMainLooper())
+  private var pendingDraftRunnable: Runnable? = null
+  private var pendingDraftText: String? = null
   private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
     typeface = ReactFontManager.getInstance().getTypeface("Ionicons", Typeface.NORMAL, context.assets)
     textSize = 20f * resources.displayMetrics.density
     textAlign = Paint.Align.CENTER
   }
+
+  private fun cancelPendingDraftSave(flush: Boolean) {
+    pendingDraftRunnable?.let { draftHandler.removeCallbacks(it) }
+    pendingDraftRunnable = null
+    val textToFlush = pendingDraftText
+    pendingDraftText = null
+    if (flush && textToFlush != null && boundOwner.isNotBlank() && boundConversation.isNotBlank()) {
+      ChatComposerStorage.saveDraft(context, boundOwner, boundConversation, textToFlush)
+    }
+  }
+
   private val watcher = object : TextWatcher {
     override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
     override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {
-      ChatComposerStorage.saveDraft(context, boundOwner, boundConversation, text?.toString().orEmpty())
+      val nextText = text?.toString().orEmpty()
+      pendingDraftText = nextText
+      pendingDraftRunnable?.let { draftHandler.removeCallbacks(it) }
+      val ownerSnapshot = boundOwner
+      val convSnapshot = boundConversation
+      val runnable = Runnable {
+        pendingDraftRunnable = null
+        pendingDraftText = null
+        if (ownerSnapshot.isNotBlank() && convSnapshot.isNotBlank()) {
+          ChatComposerStorage.saveDraft(context, ownerSnapshot, convSnapshot, nextText)
+        }
+      }
+      pendingDraftRunnable = runnable
+      draftHandler.postDelayed(runnable, 250L)
       updateAvailability()
     }
     override fun afterTextChanged(text: Editable?) = Unit
@@ -78,6 +107,7 @@ class ChatSendButton(context: ThemedReactContext) : View(context) {
   }
 
   fun detachInput() {
+    cancelPendingDraftSave(flush = true)
     input?.removeTextChangedListener(watcher)
     input = null
     updateAvailability()
@@ -116,6 +146,7 @@ class ChatSendButton(context: ThemedReactContext) : View(context) {
     var messageId = ""
     var failure = ""
     if (consumed) {
+      cancelPendingDraftSave(flush = false)
       try {
         messageId = ChatComposerStorage.consume(context, ownerId, receiverId, conversationId, text, pressedAt)
       } catch (error: Exception) {

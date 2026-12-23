@@ -1,7 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import auth from '@react-native-firebase/auth';
+import {isTabSwipeHintKey} from '../utils/tabSwipe';
 import RNFS from 'react-native-fs';
 import {zip, unzip} from 'react-native-zip-archive';
-import {open} from 'react-native-quick-sqlite';
+import {QuickSQLite} from 'react-native-quick-sqlite';
 import {
   deleteAppDataFile,
   downloadAppDataFile,
@@ -14,6 +16,7 @@ import {
   POST_LOGIN_REQUIRED_ROUTE_KEY,
 } from './startupCoordinator';
 import {
+  initializeCoreDatabases,
   reinitializeCoreDatabasesAfterRestore,
   resetCoreDatabaseConnections,
 } from './dbLifecycleManager';
@@ -22,18 +25,53 @@ import {getBackupProfileGateState} from '../utils/profileSetupGate';
 import {readCachedSessionUser, writeCachedSessionUser} from './sessionService';
 import {publishAccountsChanged} from './accountsChangeBus';
 import {publishBackupRestored} from './backupRestoreEvents';
+import {readSettingsToKeepOnRestore} from './settingsSync';
+import {SETTINGS_SYNC_STATE_KEYS} from './settingsSyncKeys';
+import {
+  ARCHIVE_NAME_PREFIX,
+  getBackupCreatedAt,
+  getBackupDataScore,
+  selectBackupFilesForUser,
+  selectBackupsToPrune,
+} from './backupFiles';
 
 const DB_FILE_BASES = ['accountsDB.db', 'ledgerDB.db', 'accountApp.db', 'chatDB.db'];
 const BACKUP_DIR = `${RNFS.CachesDirectoryPath}/backup_tmp`;
-const ARCHIVE_NAME_PREFIX = 'backup_';
 export const BACKUP_VERSION_OPTIONS = [1, 2, 3];
 export const DEFAULT_BACKUP_VERSION_COUNT = 2;
 export const BACKUP_VERSION_COUNT_KEY = 'backup.versionCount';
 const DEFAULT_ONLY_ACCOUNT_LIMIT = 4;
 const BACKUP_META_KEY = 'backup.meta';
+// Auto-backup schedule state (owned by utils/backupQueue). Device-local:
+// never written into a backup and never overwritten by a restore.
+export const BACKUP_FREQUENCY_KEY = 'backup.frequency';
+export const BACKUP_TIMES_PER_PERIOD_KEY = 'backup.timesPerPeriod';
+export const BACKUP_DIRTY_AT_KEY = 'backup.dirtyAt';
+export const BACKUP_SNAPSHOT_AT_KEY = 'backup.lastSnapshotAt';
+export const BACKUP_LAST_ATTEMPT_AT_KEY = 'backup.lastAttemptAt';
+const AUTO_BACKUP_SCHEDULE_KEYS = [
+  BACKUP_FREQUENCY_KEY,
+  BACKUP_TIMES_PER_PERIOD_KEY,
+  BACKUP_DIRTY_AT_KEY,
+  BACKUP_SNAPSHOT_AT_KEY,
+  BACKUP_LAST_ATTEMPT_AT_KEY,
+];
 const RECEIPTS_DIR_NAME = 'receipts';
 const CHAT_DB_NAME = 'chatDB.db';
 const CHAT_BACKUP_DIAG = '[CHAT_BACKUP_DIAG]';
+export const BACKUP_INCLUDE_RECEIPTS_KEY = 'backup.includeReceipts';
+export const BACKUP_INCLUDE_VOICE_KEY = 'backup.includeVoiceNotes';
+
+export const readMediaBackupPreferences = async () => {
+  const pairs = await AsyncStorage.multiGet([
+    BACKUP_INCLUDE_RECEIPTS_KEY,
+    BACKUP_INCLUDE_VOICE_KEY,
+  ]);
+  return {
+    includeReceipts: pairs[0]?.[1] !== 'false',
+    includeVoiceNotes: pairs[1]?.[1] !== 'false',
+  };
+};
 
 const EXCLUDED_ASYNC_KEYS = new Set([
   'firebaseToken',
@@ -45,6 +83,8 @@ const EXCLUDED_ASYNC_KEYS = new Set([
   'backup.enabled',
   'home.notificationPermissionPrompt.v1',
   BACKUP_META_KEY,
+  ...AUTO_BACKUP_SCHEDULE_KEYS,
+  ...SETTINGS_SYNC_STATE_KEYS,
 ]);
 
 const PROTECTED_ASYNC_KEYS = new Set([
@@ -58,7 +98,15 @@ const PROTECTED_ASYNC_KEYS = new Set([
   BACKUP_RESTORE_PENDING_KEY,
   POST_LOGIN_REQUIRED_ROUTE_KEY,
   BACKUP_META_KEY,
+  ...AUTO_BACKUP_SCHEDULE_KEYS,
+  ...SETTINGS_SYNC_STATE_KEYS,
 ]);
+
+// Backups are named and found by this uid. The signed-in Firebase session is
+// the source of truth; the stored copy is only a fallback before it is ready.
+export const getActiveFirebaseUid = async () =>
+  String(auth().currentUser?.uid || '').trim() ||
+  String((await AsyncStorage.getItem('firebaseUid')) || '').trim();
 
 const assertBackupAccessOrThrow = async () => {
   const gate = await getBackupProfileGateState();
@@ -96,26 +144,11 @@ const safeJsonParse = (raw, fallback = {}) => {
 
 const getDbPath = dbName => `${RNFS.DocumentDirectoryPath}/${dbName}`;
 
-const escapeRegExp = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 const getVersionedArchiveName = firebaseUid =>
   `${ARCHIVE_NAME_PREFIX}${firebaseUid || 'unknown'}_${Date.now()}.zip`;
 
 const getLegacyArchiveName = firebaseUid =>
   `${ARCHIVE_NAME_PREFIX}${firebaseUid || 'unknown'}.zip`;
-
-const parseBackupCreatedAt = file => {
-  const match = String(file?.name || '').match(/_(\d+)\.zip$/);
-  if (match) {
-    return Number(match[1]) || 0;
-  }
-  return new Date(file?.modifiedTime || 0).getTime() || 0;
-};
-
-const sortBackupFilesNewestFirst = files =>
-  (files || [])
-    .slice()
-    .sort((a, b) => parseBackupCreatedAt(b) - parseBackupCreatedAt(a));
 
 const normalizeBackupVersionCount = value => {
   const numeric = Number(value);
@@ -141,30 +174,33 @@ export const setBackupVersionCount = async count => {
 };
 
 const getBackupFilesForUser = async firebaseUid => {
-  const normalizedUid = String(firebaseUid || '').trim();
-  if (!normalizedUid) {
+  if (!String(firebaseUid || '').trim()) {
     return [];
   }
-  const files = await listAppDataFiles();
-  const uidPattern = escapeRegExp(normalizedUid);
-  const namePattern = new RegExp(
-    `^${escapeRegExp(ARCHIVE_NAME_PREFIX)}${uidPattern}(?:_\\d+)?\\.zip$`,
-  );
-  return sortBackupFilesNewestFirst(
-    files.filter(file => namePattern.test(String(file?.name || ''))),
-  );
+  return selectBackupFilesForUser(await listAppDataFiles(), firebaseUid);
+};
+
+// Runs on the connection the app already uses for this file. Opening and
+// closing another handle by the same name would close the app's own handle
+// (quick-sqlite keys connections by name) and leak a connection each time.
+const executeOnAppDatabase = (dbName, query) => {
+  try {
+    return QuickSQLite.execute(dbName, query);
+  } catch (error) {
+    if (!/not open/i.test(String(error?.message || error))) {
+      throw error;
+    }
+    initializeCoreDatabases();
+    return QuickSQLite.execute(dbName, query);
+  }
 };
 
 const getTableCount = (dbName, tableName) => {
-  let db = null;
   try {
-    db = open({name: dbName});
-    const result = db.execute(`SELECT COUNT(*) as total FROM ${tableName}`);
+    const result = executeOnAppDatabase(dbName, `SELECT COUNT(*) as total FROM ${tableName}`);
     return Number(result.rows?._array?.[0]?.total || 0);
   } catch {
     return 0;
-  } finally {
-    if (db) db.close();
   }
 };
 
@@ -199,10 +235,8 @@ const assertSnapshotSafeForBackup = ({source, counts}) => {
 };
 
 const getDbPathFromPragma = dbName => {
-  let db = null;
   try {
-    db = open({name: dbName});
-    const result = db.execute('PRAGMA database_list');
+    const result = executeOnAppDatabase(dbName, 'PRAGMA database_list');
     const rows = result.rows?._array || [];
     const mainRow = rows.find(row => row.name === 'main');
     if (mainRow?.file) {
@@ -210,21 +244,15 @@ const getDbPathFromPragma = dbName => {
     }
   } catch (error) {
     console.warn(`Backup path lookup failed for ${dbName}:`, error);
-  } finally {
-    if (db) db.close();
   }
   return null;
 };
 
 const checkpointDatabase = dbName => {
-  let db = null;
   try {
-    db = open({name: dbName});
-    db.execute('PRAGMA wal_checkpoint(FULL);');
+    executeOnAppDatabase(dbName, 'PRAGMA wal_checkpoint(FULL);');
   } catch (error) {
     console.warn(`Backup checkpoint skipped for ${dbName}:`, error);
-  } finally {
-    if (db) db.close();
   }
 };
 
@@ -261,9 +289,14 @@ const locateRestoreTarget = async dbName => {
   return getDbPath(dbName);
 };
 
+const countStoredList = raw => {
+  const parsed = safeJsonParse(raw || '[]', []);
+  return Array.isArray(parsed) ? parsed.length : 0;
+};
+
 const collectAsyncStorageSnapshot = async () => {
   const keys = await AsyncStorage.getAllKeys();
-  const filtered = keys.filter(key => !EXCLUDED_ASYNC_KEYS.has(key));
+  const filtered = keys.filter(key => !EXCLUDED_ASYNC_KEYS.has(key) && !isTabSwipeHintKey(key));
   if (filtered.length === 0) {
     return {};
   }
@@ -292,9 +325,7 @@ const readManifestFromRestoreDir = async dataDir => {
 };
 
 const validateRestoreManifest = async manifest => {
-  const activeFirebaseUid = String(
-    (await AsyncStorage.getItem('firebaseUid')) || '',
-  ).trim();
+  const activeFirebaseUid = await getActiveFirebaseUid();
   const backupFirebaseUid = String(manifest?.firebaseUid || '').trim();
 
   if (activeFirebaseUid && backupFirebaseUid && activeFirebaseUid !== backupFirebaseUid) {
@@ -316,15 +347,16 @@ const restoreAsyncStorageSnapshot = async payload => {
   const preservedPairs = await AsyncStorage.multiGet(
     Array.from(PROTECTED_ASYNC_KEYS),
   );
+  const syncedSettingsToKeep = await readSettingsToKeepOnRestore();
   const currentKeys = await AsyncStorage.getAllKeys();
-  const removableKeys = currentKeys.filter(key => !PROTECTED_ASYNC_KEYS.has(key));
+  const removableKeys = currentKeys.filter(key => !PROTECTED_ASYNC_KEYS.has(key) && !isTabSwipeHintKey(key));
 
   if (removableKeys.length > 0) {
     await AsyncStorage.multiRemove(removableKeys);
   }
 
   const restoreEntries = Object.entries(normalizedPayload)
-    .filter(([key, value]) => !PROTECTED_ASYNC_KEYS.has(key) && value != null)
+    .filter(([key, value]) => !PROTECTED_ASYNC_KEYS.has(key) && !isTabSwipeHintKey(key) && value != null)
     .map(([key, value]) => [key, String(value)]);
 
   if (restoreEntries.length > 0) {
@@ -335,9 +367,17 @@ const restoreAsyncStorageSnapshot = async payload => {
   if (preservedEntries.length > 0) {
     await AsyncStorage.multiSet(preservedEntries);
   }
+  if (syncedSettingsToKeep.length > 0) {
+    await AsyncStorage.multiSet(syncedSettingsToKeep);
+  }
 };
 
-const writeSnapshotFiles = async ({firebaseUid, includeReceipts = true, source = 'manual'}) => {
+const writeSnapshotFiles = async ({
+  firebaseUid,
+  includeReceipts = true,
+  includeVoiceNotes = true,
+  source = 'manual',
+}) => {
   await safeUnlink(BACKUP_DIR);
   await ensureDir(BACKUP_DIR);
 
@@ -394,8 +434,8 @@ const writeSnapshotFiles = async ({firebaseUid, includeReceipts = true, source =
     }
     const walName = `${dbName}-wal`;
     const shmName = `${dbName}-shm`;
-    const walSource = await locateDbPath(walName);
-    const shmSource = await locateDbPath(shmName);
+    const walSource = `${sourcePath}-wal`;
+    const shmSource = `${sourcePath}-shm`;
     if (await RNFS.exists(walSource)) {
       await RNFS.copyFile(walSource, `${dataDir}/${walName}`);
       dbFiles.push(walName);
@@ -430,9 +470,45 @@ const writeSnapshotFiles = async ({firebaseUid, includeReceipts = true, source =
         }
       }
     }
+    const chatMediaImagesSource = `${RNFS.DocumentDirectoryPath}/chat_media/images`;
+    if (await RNFS.exists(chatMediaImagesSource)) {
+      const chatMediaTarget = `${dataDir}/chat_media/images`;
+      await ensureDir(chatMediaTarget);
+      const mediaFiles = await RNFS.readDir(chatMediaImagesSource);
+      for (const file of mediaFiles) {
+        if (file.isFile()) {
+          await RNFS.copyFile(file.path, `${chatMediaTarget}/${file.name}`);
+          receiptFiles.push(`chat_media/images/${file.name}`);
+        }
+      }
+    }
   }
+  if (includeVoiceNotes) {
+    const chatMediaVoiceSource = `${RNFS.DocumentDirectoryPath}/chat_media/voice`;
+    if (await RNFS.exists(chatMediaVoiceSource)) {
+      const chatMediaTarget = `${dataDir}/chat_media/voice`;
+      await ensureDir(chatMediaTarget);
+      const mediaFiles = await RNFS.readDir(chatMediaVoiceSource);
+      for (const file of mediaFiles) {
+        if (file.isFile()) {
+          await RNFS.copyFile(file.path, `${chatMediaTarget}/${file.name}`);
+          receiptFiles.push(`chat_media/voice/${file.name}`);
+        }
+      }
+    }
+  }
+  console.log(
+    `${CHAT_BACKUP_DIAG} media_backup receipts_and_images=${includeReceipts} voice=${includeVoiceNotes} count=${receiptFiles.length}`,
+  );
 
-  const dataCounts = collectBackupDataCounts();
+  const dataCounts = {
+    ...collectBackupDataCounts(),
+    // The Ledger list itself (ledger_contacts; the old AsyncStorage list
+    // before that table exists).
+    ledgerListContacts:
+      getTableCount('ledgerDB.db', 'ledger_contacts') ||
+      countStoredList(asyncData.ledgerContacts),
+  };
   assertSnapshotSafeForBackup({source, counts: dataCounts});
 
   const manifest = {
@@ -458,10 +534,16 @@ const writeSnapshotFiles = async ({firebaseUid, includeReceipts = true, source =
   return {dataDir, manifest};
 };
 
-export const createBackupArchive = async ({firebaseUid, includeReceipts, source}) => {
+export const createBackupArchive = async ({
+  firebaseUid,
+  includeReceipts,
+  includeVoiceNotes,
+  source,
+}) => {
   const {dataDir, manifest} = await writeSnapshotFiles({
     firebaseUid,
     includeReceipts,
+    includeVoiceNotes,
     source,
   });
   const archiveName = getVersionedArchiveName(firebaseUid);
@@ -475,21 +557,37 @@ export const createBackupArchive = async ({firebaseUid, includeReceipts, source}
   return {archivePath, archiveName, manifest};
 };
 
+let restoreInProgress = false;
+
 export const performBackup = async ({
   firebaseUid,
   accountEmail,
   includeReceipts,
+  includeVoiceNotes,
   onProgress,
   source = 'manual',
 }) => {
   await assertBackupAccessOrThrow();
-  console.log('📦 [BACKUP] ===== Starting Backup =====');
-  console.log('📦 [BACKUP] firebaseUid:', firebaseUid);
-  console.log('📦 [BACKUP] accountEmail:', accountEmail);
+  // Without the uid the archive would be named backup_unknown_* and restore
+  // would never find it.
+  if (!String(firebaseUid || '').trim()) {
+    throw new Error('backup_uid_missing');
+  }
+  // A snapshot taken mid-restore would mix old and restored data, and its
+  // upload would prune real backups.
+  if (restoreInProgress) {
+    throw new Error('backup_blocked_restore_in_progress');
+  }
+  // Changes made after this moment are not in this snapshot and stay pending.
+  const snapshotStartedAt = Date.now();
+  if (__DEV__) {
+    console.log('📦 [BACKUP] ===== Starting Backup =====', {source});
+  }
 
   const {archivePath, archiveName, manifest} = await createBackupArchive({
     firebaseUid,
     includeReceipts,
+    includeVoiceNotes,
     source,
   });
 
@@ -501,16 +599,18 @@ export const performBackup = async ({
     fileName: archiveName,
     existingFileId: null,
     onProgress,
+    appProperties: {dataScore: String(getBackupDataScore(manifest.dataCounts))},
   });
 
   console.log('✅ [BACKUP] Upload successful! Result:', uploadResult);
 
-  await AsyncStorage.setItem('backup.fileId', uploadResult.id || '');
+  await AsyncStorage.setItem('backup.fileId', uploadResult.id);
   await AsyncStorage.setItem('backup.lastSuccessAt', String(Date.now()));
   if (accountEmail) {
     await AsyncStorage.setItem('backup.accountEmail', accountEmail);
   }
   await AsyncStorage.setItem(BACKUP_META_KEY, JSON.stringify(manifest));
+  await AsyncStorage.setItem(BACKUP_SNAPSHOT_AT_KEY, String(snapshotStartedAt));
   await pruneOldBackups(firebaseUid, uploadResult.id);
 
   console.log('📦 [BACKUP] ===== Backup Complete =====');
@@ -518,15 +618,11 @@ export const performBackup = async ({
 };
 
 const pruneOldBackups = async (firebaseUid, latestFileId) => {
-  const keepLimit = await getBackupVersionCount();
-  const files = await getBackupFilesForUser(firebaseUid);
-  const keep = new Set(
-    files.slice(0, keepLimit).map(file => String(file.id || '')),
-  );
-  if (latestFileId) {
-    keep.add(String(latestFileId));
-  }
-  const stale = files.filter(file => !keep.has(String(file.id || '')));
+  const stale = selectBackupsToPrune({
+    files: await getBackupFilesForUser(firebaseUid),
+    keepLimit: await getBackupVersionCount(),
+    latestFileId,
+  });
   for (const file of stale) {
     try {
       await deleteAppDataFile(file.id);
@@ -536,27 +632,35 @@ const pruneOldBackups = async (firebaseUid, latestFileId) => {
   }
 };
 
-const resolveManualBackupParams = async ({accountEmail, includeReceipts} = {}) => {
-  const firebaseUid = await AsyncStorage.getItem('firebaseUid');
+const resolveManualBackupParams = async ({
+  accountEmail,
+  includeReceipts,
+  includeVoiceNotes,
+} = {}) => {
+  const firebaseUid = await getActiveFirebaseUid();
   const resolvedEmail =
     accountEmail || (await AsyncStorage.getItem('backup.accountEmail'));
-  let resolvedIncludeReceipts = includeReceipts;
-  if (typeof resolvedIncludeReceipts !== 'boolean') {
-    const include = await AsyncStorage.getItem('backup.includeReceipts');
-    resolvedIncludeReceipts = include !== 'false';
-  }
+  const storedMediaPrefs = await readMediaBackupPreferences();
+  const resolvedIncludeReceipts =
+    typeof includeReceipts === 'boolean'
+      ? includeReceipts
+      : storedMediaPrefs.includeReceipts;
+  const resolvedIncludeVoiceNotes =
+    typeof includeVoiceNotes === 'boolean'
+      ? includeVoiceNotes
+      : storedMediaPrefs.includeVoiceNotes;
   return {
     firebaseUid,
     accountEmail: resolvedEmail,
     includeReceipts: resolvedIncludeReceipts,
+    includeVoiceNotes: resolvedIncludeVoiceNotes,
   };
 };
 
 const logChatDbStats = stage => {
-  let db = null;
   try {
-    db = open({name: CHAT_DB_NAME});
-    const tableCheck = db.execute(
+    const tableCheck = executeOnAppDatabase(
+      CHAT_DB_NAME,
       "SELECT name FROM sqlite_master WHERE type='table' AND name='messages'",
     );
     const hasMessagesTable = Boolean(tableCheck.rows?._array?.length);
@@ -564,8 +668,8 @@ const logChatDbStats = stage => {
       console.log(`${CHAT_BACKUP_DIAG} ${stage} messages_table=false`);
       return;
     }
-    const messageCountResult = db.execute('SELECT COUNT(*) as total FROM messages');
-    const convCountResult = db.execute('SELECT COUNT(*) as total FROM conversations');
+    const messageCountResult = executeOnAppDatabase(CHAT_DB_NAME, 'SELECT COUNT(*) as total FROM messages');
+    const convCountResult = executeOnAppDatabase(CHAT_DB_NAME, 'SELECT COUNT(*) as total FROM conversations');
     const messageCount = Number(messageCountResult.rows?._array?.[0]?.total || 0);
     const conversationCount = Number(convCountResult.rows?._array?.[0]?.total || 0);
     console.log(
@@ -575,27 +679,29 @@ const logChatDbStats = stage => {
     console.log(
       `${CHAT_BACKUP_DIAG} ${stage} stats_error=${error?.message || String(error)}`,
     );
-  } finally {
-    if (db) db.close();
   }
 };
 
-export const runManualBackupNow = async ({accountEmail, includeReceipts} = {}) => {
+export const runManualBackupNow = async ({
+  accountEmail,
+  includeReceipts,
+  includeVoiceNotes,
+} = {}) => {
   await assertBackupAccessOrThrow();
   await ensureDriveScopes();
   const payload = await resolveManualBackupParams({
     accountEmail,
     includeReceipts,
+    includeVoiceNotes,
   });
   await performBackup({...payload, source: 'manual'});
-  await AsyncStorage.setItem('backup.lastSuccessAt', String(Date.now()));
   return payload;
 };
 
 export const getLatestBackupForCurrentUser = async () => {
   await assertBackupAccessOrThrow();
   await ensureDriveScopes();
-  const firebaseUid = await AsyncStorage.getItem('firebaseUid');
+  const firebaseUid = await getActiveFirebaseUid();
   const latest = await findLatestBackupFile(firebaseUid);
   return {firebaseUid, latest};
 };
@@ -603,10 +709,37 @@ export const getLatestBackupForCurrentUser = async () => {
 export const getRecentBackupsForCurrentUser = async () => {
   await assertBackupAccessOrThrow();
   await ensureDriveScopes();
-  const firebaseUid = await AsyncStorage.getItem('firebaseUid');
+  const firebaseUid = await getActiveFirebaseUid();
   const versionCount = await getBackupVersionCount();
-  const backups = (await getBackupFilesForUser(firebaseUid)).slice(0, versionCount);
+  // Exactly the backups prune keeps, so the one holding the most data can be
+  // chosen for restore even when newer, smaller backups exist.
+  const files = await getBackupFilesForUser(firebaseUid);
+  const pruned = new Set(
+    selectBackupsToPrune({files, keepLimit: versionCount}).map(file => file.id),
+  );
+  const backups = files.filter(file => !pruned.has(file.id));
   return {firebaseUid, backups, versionCount};
+};
+
+// What restoring `file` would replace on this phone. Uses Drive's time and the
+// stored data score, so nothing is downloaded.
+export const getRestoreImpact = async file => {
+  const localScore = getBackupDataScore({
+    ...collectBackupDataCounts(),
+    ledgerListContacts: getTableCount('ledgerDB.db', 'ledger_contacts'),
+  });
+  const rawScore = file?.appProperties?.dataScore;
+  const backupScore = rawScore === undefined || rawScore === null || rawScore === ''
+    ? null
+    : Number(rawScore);
+  const backupAt = getBackupCreatedAt(file);
+  const dirtyAt = Number(await AsyncStorage.getItem(BACKUP_DIRTY_AT_KEY)) || 0;
+  return {
+    localScore,
+    backupScore,
+    hasMoreData: Number.isFinite(backupScore) && localScore > backupScore,
+    changedAfterBackup: backupAt > 0 && dirtyAt > backupAt,
+  };
 };
 
 export const restoreBackupByIdFlow = async ({fileId}) => {
@@ -641,7 +774,17 @@ export const findLatestBackupFile = async firebaseUid => {
   return latest;
 };
 
+// Auto and manual backups are refused until the restore has finished.
 export const restoreFromBackup = async ({fileId}) => {
+  restoreInProgress = true;
+  try {
+    return await runRestore({fileId});
+  } finally {
+    restoreInProgress = false;
+  }
+};
+
+const runRestore = async ({fileId}) => {
   await assertBackupAccessOrThrow();
   console.log('🔄 [RESTORE] ===== Starting Restore =====');
   console.log('🔄 [RESTORE] fileId:', fileId);
@@ -700,9 +843,19 @@ export const restoreFromBackup = async ({fileId}) => {
   console.log(`${CHAT_BACKUP_DIAG} restore_zip_has_chatdb=${restoredFileNames.includes(CHAT_DB_NAME)}`);
   console.log('🔍 [RESTORE] Files to restore:', finalContents.map(f => f.name));
 
+  // Resolve all DB file paths before closing connections so path lookup never
+  // re-opens handles after close, then close all SQLite handles & WAL mmaps
+  // before overwriting or unlinking any .db / -wal / -shm file on disk.
+  const restoreTargets = new Map();
+  for (const dbName of DB_FILE_BASES) {
+    restoreTargets.set(dbName, await locateRestoreTarget(dbName));
+  }
+  const preCopyReset = resetCoreDatabaseConnections();
+  console.log('🔄 [RESTORE] Pre-copy DB close result:', preCopyReset);
+
   for (const dbName of DB_FILE_BASES) {
     const source = `${dataDir}/${dbName}`;
-    const target = await locateRestoreTarget(dbName);
+    const target = restoreTargets.get(dbName) || getDbPath(dbName);
     console.log(`🔄 [RESTORE] Restoring ${dbName} from ${source} to ${target}`);
     const sourceExists = await RNFS.exists(source);
     if (dbName === CHAT_DB_NAME) {
@@ -732,15 +885,17 @@ export const restoreFromBackup = async ({fileId}) => {
     const shmName = `${dbName}-shm`;
     const walSource = `${dataDir}/${walName}`;
     const shmSource = `${dataDir}/${shmName}`;
+    const walTarget = `${target}-wal`;
+    const shmTarget = `${target}-shm`;
     if (await RNFS.exists(walSource)) {
-      await RNFS.copyFile(walSource, await locateRestoreTarget(walName));
+      await RNFS.copyFile(walSource, walTarget);
     } else {
-      await safeUnlink(await locateRestoreTarget(walName));
+      await safeUnlink(walTarget);
     }
     if (await RNFS.exists(shmSource)) {
-      await RNFS.copyFile(shmSource, await locateRestoreTarget(shmName));
+      await RNFS.copyFile(shmSource, shmTarget);
     } else {
-      await safeUnlink(await locateRestoreTarget(shmName));
+      await safeUnlink(shmTarget);
     }
   }
 
@@ -763,6 +918,24 @@ export const restoreFromBackup = async ({fileId}) => {
       }
     }
   }
+  const restoredMediaCounts = {images: 0, voice: 0};
+  for (const subDir of ['images', 'voice']) {
+    const chatMediaSource = `${dataDir}/chat_media/${subDir}`;
+    if (await RNFS.exists(chatMediaSource)) {
+      const chatMediaTarget = `${RNFS.DocumentDirectoryPath}/chat_media/${subDir}`;
+      await ensureDir(chatMediaTarget);
+      const mediaFiles = await RNFS.readDir(chatMediaSource);
+      for (const file of mediaFiles) {
+        if (file.isFile()) {
+          await RNFS.copyFile(file.path, `${chatMediaTarget}/${file.name}`);
+          restoredMediaCounts[subDir] += 1;
+        }
+      }
+    }
+  }
+  console.log(
+    `${CHAT_BACKUP_DIAG} media_restore images=${restoredMediaCounts.images} voice=${restoredMediaCounts.voice}`,
+  );
 
   if (fileId) {
     await AsyncStorage.setItem('backup.fileId', String(fileId));
@@ -780,6 +953,11 @@ export const restoreFromBackup = async ({fileId}) => {
   if (!dbReinit.ok) {
     throw new Error('restore_db_reinitialize_failed');
   }
+
+  // The restored data is exactly what Drive already holds, so nothing is
+  // pending; uploading it again would only push older backups out.
+  await AsyncStorage.setItem(BACKUP_SNAPSHOT_AT_KEY, String(Date.now()));
+  await AsyncStorage.removeItem(BACKUP_DIRTY_AT_KEY);
 
   publishAccountsChanged({
     reason: 'backup-restored',

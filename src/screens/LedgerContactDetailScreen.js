@@ -6,6 +6,7 @@ import {
   FlatList,
   TouchableOpacity,
   Modal,
+  Image,
   TextInput,
   Animated,
   Keyboard,
@@ -19,6 +20,7 @@ import {
   Share,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {getAuth} from '@react-native-firebase/auth';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {AvoidSoftInput} from 'react-native-avoid-softinput';
 import ToggleSwitch from '../components/ui/ToggleSwitch';
@@ -26,6 +28,14 @@ import DropdownPopup from '../components/ui/popups/DropdownPopup';
 import TapEffect from '../components/ui/TapEffect';
 import ChatComposer from '../components/ledger/ChatComposer';
 import LedgerMessageBubble from '../components/ledger/LedgerMessageBubble';
+import MediaImagePreviewModal from '../components/ledger/MediaImagePreviewModal';
+import {toAbsoluteMediaPath, toMediaFileUri} from '../services/mediaStorageService';
+import {
+  stopVoicePlayback,
+  subscribeVoicePlaybackComplete,
+  toggleVoicePlayback,
+} from '../services/voicePlayerManager';
+import {LEDGER_CHAT_BUBBLE_COLORS} from '../services/chatMessageStatus';
 import {
   getDeletedTapEffectProps,
   withDeletedStyle,
@@ -48,15 +58,19 @@ import {
   updateLedgerTransactionNote,
   deleteTransaction,
   getTransactionById as getLedgerTransactionById,
+  getTransactionsByContact,
 } from '../services/ledgerDatabase';
 import {
+  getCachedUser,
   getMessageById,
   updateConversation,
   deleteMessagesHard,
   getLatestConversationMessage,
+  markMessagePlayed,
 } from '../services/chatDatabase';
 import {ensureLedgerDetailDatabasesReady} from '../services/dbLifecycleManager';
 import {
+  recoverDeliveryInbox,
   sendDeliveryReceipt,
   syncPendingMessagesForConversation,
   subscribeToIncomingMessages,
@@ -65,12 +79,17 @@ import {
   handleConversationSeen,
   resolveDirectBackBehavior,
 } from '../services/chatSystem';
-import {useChatStore, chatStore} from '../context/ChatStore';
+import {useConversationVersion, chatStore} from '../context/ChatStore';
 import {upsertChatTimelineMessage, sameChatTimeline, reconcileChatTimeline, appendChatHistoryPage} from '../services/chatTimelineUpdates';
-import {loadChatHistoryPage} from '../services/chatHistoryPage';
+import {
+  loadChatHistoryPage,
+  loadChatHistoryWindow,
+  loadNewerChatHistoryPage,
+} from '../services/chatHistoryPage';
 import useChatComposerLayout from '../hooks/useChatComposerLayout';
 import useLedgerChatController from '../hooks/useLedgerChatController';
-import {isInstalledAppUser} from '../services/ledgerChatIdentityService';
+import {derivePeerUserId, isInstalledAppUser} from '../services/ledgerChatIdentityService';
+import {buildBalanceSnapshot} from '../services/ledgerCommandService';
 import useLedgerSelectionMode from '../hooks/useLedgerSelectionMode';
 import useLedgerTransactionsController from '../hooks/useLedgerTransactionsController';
 import useDraftLedgerContact from '../hooks/useDraftLedgerContact';
@@ -80,8 +99,20 @@ import {useAppAlert} from '../context/AppAlertContext';
 const INVITE_MESSAGE = `Hey! I've been using Savingo to track expenses, manage credit records and chat for acknowledgements — all in one app. You should try it too!
 
 Download: https://play.google.com/store/apps/details?id=com.jasmeet.accountapp`;
+
+const canDeleteTransaction = txn => {
+  if (!txn) {
+    return false;
+  }
+  if (Number(txn.is_deleted) === 1) {
+    return false;
+  }
+  return txn.id !== null && txn.id !== undefined;
+};
 import {
   buildLedgerCreateEvent,
+  buildLedgerUpdateEvent,
+  buildLedgerDeleteEvent,
   sendLedgerEvent,
   removeQueuedLedgerEventsForContact,
 } from '../services/ledgerSyncService';
@@ -93,164 +124,206 @@ import {
 } from '../services/ledgerDomain';
 import {LEDGER_ACTION_TYPES} from '../services/ledgerDomain/ledgerDomainContract';
 import useLedgerConversationFocus from '../hooks/useLedgerConversationFocus';
+import {
+  CONTACT_CACHE_TTL_MS,
+  readContactBaseCache,
+  writeContactBaseCache,
+  readContactTimelineCache,
+  writeContactTimelineCache,
+  readContactIdentityCache,
+  writeContactIdentityCache,
+  readContactScrollAnchor,
+  writeContactScrollAnchor,
+  clearContactScrollAnchor,
+} from '../services/ledgerDetailCache';
 
 const LEDGER_CHAT_CACHE_PREFIX = 'ledgerChatCache:';
 const LEDGER_SYNC_ALL_ENTRIES_PREFIX = 'ledgerSyncAllEntries:';
 const DEVICE_CONTACTS_CACHE_KEY = 'ledgerDeviceContacts';
-const CONTACT_CACHE_TTL_MS = 20000;
-const CONTACT_IDENTITY_CACHE_TTL_MS = Number.POSITIVE_INFINITY;
 const PENDING_SYNC_RECENT_WINDOW_MS = 2 * 60 * 1000;
 const PENDING_SYNC_MAX_BATCH = 20;
-const CONTACT_BASE_CACHE_MAX_ENTRIES = 15;
-const CONTACT_TIMELINE_CACHE_MAX_ENTRIES = 8;
-const CONTACT_IDENTITY_CACHE_MAX_ENTRIES = 15;
-const CONTACT_TIMELINE_CACHE_MAX_ITEMS = 80;
-const CONTACT_BASE_CACHE = new Map();
-const CONTACT_TIMELINE_CACHE = new Map();
-const CONTACT_IDENTITY_CACHE = new Map();
+let cachedDeviceContactsList = null;
 
-const getContactCacheKey = contactRecordId => String(contactRecordId || '').trim();
+const normalizePhoneDigits = phone => {
+  if (!phone) return '';
+  const digits = String(phone).replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
 
-const pruneBoundedCache = (cache, maxEntries) => {
-  while (cache.size > maxEntries) {
-    const oldestKey = cache.keys().next().value;
-    if (!oldestKey) {
-      break;
+const resolveHeaderPhoneFromList = (contactObj, deviceContacts) => {
+  const contactPhones = [
+    ...(Array.isArray(contactObj?.phoneNumbers)
+      ? contactObj.phoneNumbers.map(item => String(item?.number || '').trim()).filter(Boolean)
+      : []),
+    String(contactObj?.phoneComputed || '').trim(),
+  ].filter(Boolean);
+  if (!contactPhones.length) {
+    return '';
+  }
+  const recordId = String(contactObj?.recordID || '').trim();
+  if (recordId && !recordId.startsWith('app_')) {
+    return contactPhones[0];
+  }
+  if (!Array.isArray(deviceContacts) || !deviceContacts.length) {
+    return '';
+  }
+  const normalizedCandidates = new Set(
+    contactPhones.map(phone => normalizePhoneDigits(phone)).filter(Boolean),
+  );
+  if (!normalizedCandidates.size) {
+    return '';
+  }
+  for (const deviceContact of deviceContacts) {
+    const deviceNumbers = [
+      String(deviceContact?.phoneComputed || '').trim(),
+      ...(Array.isArray(deviceContact?.phoneNumbers)
+        ? deviceContact.phoneNumbers.map(item => String(item?.number || '').trim())
+        : []),
+    ].filter(Boolean);
+    if (!deviceNumbers.length) continue;
+    const matched = deviceNumbers.find(number =>
+      normalizedCandidates.has(normalizePhoneDigits(number)),
+    );
+    if (matched) return matched;
+  }
+  return '';
+};
+
+const buildInitialDetailSnapshot = (contactObj, routeInitialConversationId) => {
+  const recordId = String(contactObj?.recordID || '').trim();
+  const emptyBalance = {netBalance: 0, totalPaid: 0, totalGet: 0, transactionCount: 0};
+  const selfUid = String(getAuth().currentUser?.uid || '').trim() || null;
+  const peerUid = String(derivePeerUserId(contactObj) || '').trim();
+  const cachedIdentity = recordId ? readContactIdentityCache(recordId) : null;
+  const installStateRaw = String(
+    cachedIdentity?.appInstallState || contactObj?.appInstallState || '',
+  ).trim().toLowerCase();
+  let initialIsAppUser =
+    installStateRaw === 'installed' ? true : installStateRaw === 'uninstalled' ? false : null;
+  const preferredConv = String(routeInitialConversationId || '').trim();
+  const cachedConv = String(cachedIdentity?.conversationId || '').trim();
+  const deterministicConv =
+    selfUid && peerUid && selfUid !== peerUid
+      ? [selfUid, peerUid].sort().join('_')
+      : '';
+  const initialConversationId = preferredConv || cachedConv || deterministicConv || null;
+  const initialHeaderPhone = resolveHeaderPhoneFromList(contactObj, cachedDeviceContactsList);
+
+  let initialAppUser = null;
+  let initialTransactions = [];
+  let initialBalance = emptyBalance;
+  let initialTimeline = [];
+  let initialHasMore = false;
+  let initialCursor = null;
+  let initialHasNewer = false;
+  let initialNewerCursor = null;
+  let initialAnchorIndex = 0;
+  let initialHasLoaded = false;
+
+  if (recordId) {
+    try {
+      ensureLedgerDetailDatabasesReady();
+      const cachedSqlUser = peerUid ? getCachedUser(peerUid) : null;
+      if (initialIsAppUser === null) {
+        const hasFlaggedAppUser =
+          contactObj?.isAppUser === true || Number(contactObj?.isAppUser) === 1;
+        if (hasFlaggedAppUser || (peerUid && cachedSqlUser)) {
+          initialIsAppUser = true;
+        }
+      }
+      if (initialIsAppUser === true && peerUid) {
+        const photoURL = String(
+          cachedIdentity?.appUser?.photoURL ||
+            cachedIdentity?.appUser?.photo_url ||
+            cachedSqlUser?.photo_url ||
+            contactObj?.photoURL ||
+            contactObj?.photo_url ||
+            '',
+        ).trim();
+        initialAppUser = cachedIdentity?.appUser
+          ? {...cachedIdentity.appUser, ...(photoURL ? {photoURL} : {})}
+          : {
+              userId: peerUid,
+              firebaseUid: peerUid,
+              displayName:
+                cachedSqlUser?.display_name ||
+                contactObj?.displayName ||
+                contactObj?.savedName ||
+                'Contact',
+              appInstallState: 'installed',
+              ...(photoURL ? {photoURL} : {}),
+            };
+      }
+      const cachedBase = readContactBaseCache(recordId);
+      if (cachedBase) {
+        initialTransactions = cachedBase.transactions || [];
+        initialBalance = cachedBase.balance || emptyBalance;
+      } else {
+        initialTransactions = getTransactionsByContact(recordId);
+        initialBalance = buildBalanceSnapshot(recordId, initialTransactions);
+      }
+      const savedAnchor = readContactScrollAnchor(recordId);
+      const savedAnchorConv = String(savedAnchor?.conversationId || '').trim() || null;
+      const cachedTimeline = readContactTimelineCache(recordId);
+      const cachedTimelineConv = String(cachedTimeline?.conversationId || '').trim() || null;
+      if (savedAnchor?.anchorId && (!savedAnchorConv || savedAnchorConv === initialConversationId)) {
+        const win = loadChatHistoryWindow({
+          contactRecordId: recordId,
+          conversationId: initialConversationId,
+          anchor: savedAnchor,
+          halfLimit: 20,
+        });
+        initialTimeline = Array.isArray(win?.items) ? win.items : [];
+        initialHasMore = Boolean(win?.hasMore);
+        initialCursor = win?.cursor || null;
+        initialHasNewer = Boolean(win?.hasNewer);
+        initialNewerCursor = win?.newerCursor || null;
+        initialAnchorIndex = Number(win?.anchorIndex || 0);
+        initialHasLoaded = true;
+      } else if (cachedTimeline && cachedTimelineConv === initialConversationId) {
+        initialTimeline = Array.isArray(cachedTimeline.timeline)
+          ? cachedTimeline.timeline.slice(0, 50)
+          : [];
+        initialHasLoaded = true;
+      } else {
+        const page = loadChatHistoryPage({
+          contactRecordId: recordId,
+          conversationId: initialConversationId,
+          limit: 50,
+        });
+        initialTimeline = Array.isArray(page?.items) ? page.items : [];
+        initialHasMore = Boolean(page?.hasMore);
+        initialCursor = page?.cursor || null;
+        initialHasLoaded = true;
+      }
+    } catch (_) {
+      // Fall back cleanly to mount effects if DB is not yet ready.
     }
-    cache.delete(oldestKey);
   }
-};
 
-const removeStaleContactCacheEntries = (
-  cache,
-  maxAgeMs = CONTACT_CACHE_TTL_MS,
-) => {
-  if (!Number.isFinite(maxAgeMs)) {
-    return;
-  }
-  const now = Date.now();
-  Array.from(cache.entries()).forEach(([key, value]) => {
-    const updatedAt = Number(value?.updatedAt || 0);
-    if (!updatedAt || now - updatedAt >= maxAgeMs) {
-      cache.delete(key);
-    }
-  });
-};
-
-const readBoundedContactCache = (
-  cache,
-  contactRecordId,
-  options = {},
-) => {
-  removeStaleContactCacheEntries(cache, options.maxAgeMs);
-  const key = getContactCacheKey(contactRecordId);
-  if (!key) {
-    return null;
-  }
-  const value = cache.get(key) || null;
-  if (!value) {
-    return null;
-  }
-  cache.delete(key);
-  cache.set(key, value);
-  return value;
-};
-
-const writeBoundedContactCache = (
-  cache,
-  contactRecordId,
-  value,
-  maxEntries,
-  options = {},
-) => {
-  removeStaleContactCacheEntries(cache, options.maxAgeMs);
-  const key = getContactCacheKey(contactRecordId);
-  if (!key) {
-    return;
-  }
-  if (cache.has(key)) {
-    cache.delete(key);
-  }
-  cache.set(key, {
-    ...value,
-    updatedAt: Date.now(),
-  });
-  pruneBoundedCache(cache, maxEntries);
-};
-
-const deleteContactCaches = contactRecordId => {
-  const key = getContactCacheKey(contactRecordId);
-  if (!key) {
-    return;
-  }
-  CONTACT_BASE_CACHE.delete(key);
-  CONTACT_TIMELINE_CACHE.delete(key);
-  CONTACT_IDENTITY_CACHE.delete(key);
-};
-
-const readContactBaseCache = contactRecordId => {
-  return readBoundedContactCache(CONTACT_BASE_CACHE, contactRecordId, {
-    maxAgeMs: CONTACT_CACHE_TTL_MS,
-  });
-};
-
-const writeContactBaseCache = (contactRecordId, transactions, balance) => {
-  writeBoundedContactCache(
-    CONTACT_BASE_CACHE,
-    contactRecordId,
-    {
-    transactions: Array.isArray(transactions) ? transactions : [],
-    balance: balance || {
-      netBalance: 0,
-      totalPaid: 0,
-      totalGet: 0,
-      transactionCount: 0,
-    },
-    },
-    CONTACT_BASE_CACHE_MAX_ENTRIES,
-  );
-};
-
-const readContactTimelineCache = contactRecordId => {
-  return readBoundedContactCache(CONTACT_TIMELINE_CACHE, contactRecordId, {
-    maxAgeMs: CONTACT_CACHE_TTL_MS,
-  });
-};
-
-const writeContactTimelineCache = (contactRecordId, timeline, conversationId = null) => {
-  const nextTimeline = Array.isArray(timeline)
-    ? timeline.slice(0, CONTACT_TIMELINE_CACHE_MAX_ITEMS)
-    : [];
-  writeBoundedContactCache(
-    CONTACT_TIMELINE_CACHE,
-    contactRecordId,
-    {
-    timeline: nextTimeline,
-    conversationId: String(conversationId || '').trim() || null,
-    },
-    CONTACT_TIMELINE_CACHE_MAX_ENTRIES,
-  );
-};
-
-const readContactIdentityCache = contactRecordId => {
-  return readBoundedContactCache(CONTACT_IDENTITY_CACHE, contactRecordId, {
-    maxAgeMs: CONTACT_IDENTITY_CACHE_TTL_MS,
-  });
-};
-
-const writeContactIdentityCache = (contactRecordId, identity) => {
-  if (!identity) {
-    return;
-  }
-  writeBoundedContactCache(
-    CONTACT_IDENTITY_CACHE,
-    contactRecordId,
-    identity,
-    CONTACT_IDENTITY_CACHE_MAX_ENTRIES,
-    {
-      maxAgeMs: CONTACT_IDENTITY_CACHE_TTL_MS,
-    },
-  );
+  return {
+    contactRecordId: recordId,
+    currentUserId: selfUid,
+    appUser: initialAppUser,
+    isAppUser: initialIsAppUser,
+    conversationId: initialConversationId,
+    transactions: initialTransactions,
+    balance: initialBalance,
+    timeline: initialTimeline,
+    hasMore: initialHasMore,
+    cursor: initialCursor,
+    hasNewer: initialHasNewer,
+    newerCursor: initialNewerCursor,
+    anchorIndex: initialAnchorIndex,
+    hasLoaded: initialHasLoaded,
+    loadedConversationId: initialHasLoaded ? initialConversationId : null,
+    headerPhone: initialHeaderPhone,
+    timelineKey: recordId ? `${recordId}:${String(initialConversationId || 'null')}` : '',
+    conversationVersion: initialConversationId
+      ? chatStore.getState().conversationVersion?.[initialConversationId] || 0
+      : 0,
+  };
 };
 
 const hexToRgba = (hexColor, alpha = 1) => {
@@ -266,7 +339,7 @@ const hexToRgba = (hexColor, alpha = 1) => {
 
 const LedgerContactDetailScreen = ({route, navigation}) => {
   const {colors, isDark} = useTheme();
-  const {deletedUiStyles, getDeletedIconColor, renderDeletedBadge, renderDeletedNote} =
+  const {deletedUiStyles, renderDeletedBadge, renderDeletedNote} =
     useDeletedUi();
   const {showAlert} = useAppAlert();
   const themedAlert = useCallback(
@@ -306,13 +379,17 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const currencySymbol = useCurrencySymbol();
   const insets = useSafeAreaInsets();
 
-  const [transactions, setTransactions] = useState([]);
-  const [balance, setBalance] = useState({
-    netBalance: 0,
-    totalPaid: 0,
-    totalGet: 0,
-    transactionCount: 0,
-  });
+  const initialSnapshotRef = useRef(null);
+  if (!initialSnapshotRef.current) {
+    initialSnapshotRef.current = buildInitialDetailSnapshot(
+      contact,
+      route?.params?.initialConversationId,
+    );
+  }
+  const initialSnapshot = initialSnapshotRef.current;
+
+  const [transactions, setTransactions] = useState(initialSnapshot.transactions);
+  const [balance, setBalance] = useState(initialSnapshot.balance);
   const [transactionModalVisible, setTransactionModalVisible] = useState(false);
   const [transactionType, setTransactionType] = useState('paid'); // 'paid' or 'get'
   const [amount, setAmount] = useState('');
@@ -330,33 +407,46 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const [menuAnchor, setMenuAnchor] = useState({x: 0, y: 0, width: 36, height: 36});
 
   // Chat-related states
-  const [appUser, setAppUser] = useState(null);
-  const [conversationId, setConversationId] = useState(null);
-  const [isAppUser, setIsAppUser] = useState(() => {
-    const s = String(contact?.appInstallState || '').trim().toLowerCase();
-    if (s === 'installed') {
-      return true;
-    }
-    if (s === 'uninstalled') {
-      return false;
-    }
-    return null;
-  });
-  const [unifiedTimeline, setUnifiedTimeline] = useState([]);
+  const [appUser, setAppUser] = useState(initialSnapshot.appUser);
+  const [conversationId, setConversationId] = useState(initialSnapshot.conversationId);
+  const [isAppUser, setIsAppUser] = useState(initialSnapshot.isAppUser);
+  const [unifiedTimeline, setUnifiedTimeline] = useState(initialSnapshot.timeline);
   const chatDraftRef = useRef('');
-  const historyPageRef = useRef(null);
+  const historyPageRef = useRef(
+    initialSnapshot.hasLoaded && initialSnapshot.timelineKey
+      ? {
+          key: initialSnapshot.timelineKey,
+          epoch: 1,
+          loading: false,
+          loadingNewer: false,
+          cursor: initialSnapshot.cursor,
+          hasMore: initialSnapshot.hasMore,
+          newerCursor: initialSnapshot.newerCursor,
+          hasNewer: initialSnapshot.hasNewer,
+        }
+      : null,
+  );
+  const scrollStateRef = useRef({offset: 0, anchor: null});
   const timelineRowsRef = useRef(unifiedTimeline);
   timelineRowsRef.current = unifiedTimeline;
-  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(initialSnapshot.hasMore);
+  const [hasNewerHistory, setHasNewerHistory] = useState(Boolean(initialSnapshot.hasNewer));
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [loadingChat, setLoadingChat] = useState(false);
   const [timelineLoading, setTimelineLoading] = useState(false);
-  const [hasLoadedTimeline, setHasLoadedTimeline] = useState(false);
-  const [currentUserId, setCurrentUserId] = useState(null);
-  const [headerPhone, setHeaderPhone] = useState('');
+  const [hasLoadedTimeline, setHasLoadedTimeline] = useState(initialSnapshot.hasLoaded);
+  const hasLoadedTimelineRef = useRef(initialSnapshot.hasLoaded);
+  const [loadedTimelineConversationId, setLoadedTimelineConversationId] = useState(
+    initialSnapshot.loadedConversationId,
+  );
+  const loadedTimelineConversationIdRef = useRef(initialSnapshot.loadedConversationId);
+  const hydratedContactRecordIdRef = useRef(
+    initialSnapshot.hasLoaded ? initialSnapshot.contactRecordId : '',
+  );
+  const [currentUserId, setCurrentUserId] = useState(initialSnapshot.currentUserId);
+  const [headerPhone, setHeaderPhone] = useState(initialSnapshot.headerPhone);
   const {width: screenWidth, height: screenHeight} = Dimensions.get('window');
-  const chatStoreState = useChatStore();
-  const conversationVersion = chatStoreState.conversationVersion?.[conversationId] || 0;
+  const conversationVersion = useConversationVersion(conversationId);
 
   // Animation values
   const modalSlideAnim = useRef(new Animated.Value(300)).current;
@@ -368,8 +458,8 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const noteInputRef = useRef(null);
   const chatInputRef = useRef(null);
   const perfSeqRef = useRef(0);
-  const lastTimelineKeyRef = useRef('');
-  const lastTimelineAtRef = useRef(0);
+  const lastTimelineKeyRef = useRef(initialSnapshot.hasLoaded ? initialSnapshot.timelineKey : '');
+  const lastTimelineAtRef = useRef(initialSnapshot.hasLoaded ? Date.now() : 0);
   const screenOpenAtRef = useRef(Date.now());
   const emptyVisibleRef = useRef(false);
   const firstDataVisibleRef = useRef(false);
@@ -377,13 +467,19 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const lastHeaderHeightRef = useRef(0);
   const inputTapAtRef = useRef(0);
   const actionButtonsChangedAtRef = useRef(0);
+  const [previewImageUri, setPreviewImageUri] = useState('');
+  const [failedTxnImageIds, setFailedTxnImageIds] = useState({});
   const processedAmountEntryResultRef = useRef('');
+
+  useEffect(() => () => {
+    void stopVoicePlayback();
+  }, []);
   const isScreenFocusedRef = useRef(true);
   const menuButtonRef = useRef(null);
   const lastPendingSyncAtRef = useRef(0);
   const dataLoadInFlightRef = useRef(false);
   const lastDataLoadAtRef = useRef(0);
-  const lastConversationVersionLoadedRef = useRef(0);
+  const lastConversationVersionLoadedRef = useRef(initialSnapshot.conversationVersion);
   const menuWidth = 280;
   const menuLeft = Math.min(
     Math.max(spacing.md, menuAnchor.x + menuAnchor.width - menuWidth),
@@ -403,21 +499,31 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   );
   const perfLog = useCallback(() => {}, []);
 
-  const applyTimelineState = useCallback((timeline, hasLoaded = true) => {
+  const applyTimelineState = useCallback((timeline, hasLoaded = true, loadedConvId = null) => {
+    const normalizedLoadedConvId = hasLoaded ? (String(loadedConvId || '').trim() || null) : null;
     setUnifiedTimeline(prev => reconcileChatTimeline(prev, Array.isArray(timeline) ? (historyPageRef.current ? timeline : timeline.slice(0, 50)) : []));
+    hasLoadedTimelineRef.current = Boolean(hasLoaded);
+    loadedTimelineConversationIdRef.current = normalizedLoadedConvId;
     setHasLoadedTimeline(Boolean(hasLoaded));
+    setLoadedTimelineConversationId(normalizedLoadedConvId);
     setTimelineLoading(false);
   }, []);
 
-  const publishedTimelineRef = useRef(null);
+  const publishedTimelineRef = useRef(
+    initialSnapshot.hasLoadedTimeline ? initialSnapshot.timeline : null,
+  );
   useEffect(() => {
     if (!contactRecordId || !hasLoadedTimeline) return;
+    const activeConv = String(conversationId || '').trim() || null;
+    if (activeConv && loadedTimelineConversationId !== activeConv) return;
     publishedTimelineRef.current = unifiedTimeline;
-    writeContactTimelineCache(contactRecordId, unifiedTimeline, conversationId);
+    if (!historyPageRef.current?.hasNewer) {
+      writeContactTimelineCache(contactRecordId, unifiedTimeline, activeConv);
+    }
     dispatchLedgerDomainAction({type: LEDGER_ACTION_TYPES.UPSERT_TIMELINE,
-      payload: {timeline: {recordId: contactRecordId, conversationId,
+      payload: {timeline: {recordId: contactRecordId, conversationId: activeConv,
         hasLoaded: true, updatedAt: Date.now(), items: unifiedTimeline}}});
-  }, [contactRecordId, conversationId, hasLoadedTimeline, unifiedTimeline]);
+  }, [contactRecordId, conversationId, hasLoadedTimeline, loadedTimelineConversationId, unifiedTimeline]);
 
   useEffect(() => subscribeToIncomingMessages(event => {
     if (!event?.messageId || !conversationId) return;
@@ -431,10 +537,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
 
   const hydrateTimelineFromCache = useCallback(cachedTimeline => {
     if (cachedTimeline) {
-      applyTimelineState(cachedTimeline.timeline || [], true);
+      applyTimelineState(cachedTimeline.timeline || [], true, cachedTimeline.conversationId || null);
       return true;
     }
-    applyTimelineState([], false);
+    applyTimelineState([], false, null);
+    if (!hasLoadedTimelineRef.current) {
+      setTimelineLoading(true);
+    }
     return false;
   }, [applyTimelineState]);
 
@@ -464,17 +573,58 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
 
   const blinkLog = useCallback(() => {}, []);
 
+  const loadUnifiedTimelineRef = useRef(null);
+  const loadDataRef = useRef(null);
+  const hydratePersistedConversationTimelineRef = useRef(null);
+  const syncTransactionMutationEventRef = useRef(null);
+  const scrollToLatestTimerRef = useRef(null);
+
+  useEffect(() => () => {
+    if (scrollToLatestTimerRef.current) {
+      clearTimeout(scrollToLatestTimerRef.current);
+      scrollToLatestTimerRef.current = null;
+    }
+  }, []);
+
   const scrollToLatest = useCallback((reason, delayMs = 0) => {
+    const isSmooth = reason === 'jump-button';
     const run = () => {
-      listRef.current?.scrollToOffset?.({offset: 0, animated: false});
-      perfLog('list:scroll-latest', {reason, delayMs});
+      if (historyPageRef.current?.hasNewer) {
+        clearContactScrollAnchor(contactRecordId);
+        const maybePromise = loadUnifiedTimelineRef.current?.(conversationId || null, {
+          force: true,
+          forceLatest: true,
+        });
+        if (isSmooth) {
+          Promise.resolve(maybePromise).then(() => {
+            requestAnimationFrame(() => {
+              listRef.current?.scrollToOffset?.({offset: 0, animated: true});
+            });
+          });
+        } else {
+          Promise.resolve(maybePromise).then(() => {
+            requestAnimationFrame(() => {
+              listRef.current?.scrollToOffset?.({offset: 0, animated: false});
+            });
+          });
+        }
+      } else {
+        listRef.current?.scrollToOffset?.({offset: 0, animated: isSmooth});
+      }
+      perfLog('list:scroll-latest', {reason, delayMs, animated: isSmooth});
     };
     if (delayMs > 0) {
-      setTimeout(run, delayMs);
+      if (scrollToLatestTimerRef.current) {
+        clearTimeout(scrollToLatestTimerRef.current);
+      }
+      scrollToLatestTimerRef.current = setTimeout(() => {
+        scrollToLatestTimerRef.current = null;
+        run();
+      }, delayMs);
       return;
     }
     requestAnimationFrame(run);
-  }, []);
+  }, [contactRecordId, conversationId, perfLog]);
 
   const normalizePhoneNumber = useCallback((phone) => {
     if (!phone) return '';
@@ -622,12 +772,6 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     onScreenFocusSync: handleScreenFocusSync,
   });
 
-
-  useEffect(() => {
-    return () => {
-      deleteContactCaches(contactRecordId);
-    };
-  }, [contactRecordId]);
   useEffect(() => {
     if (optionsVisible) {
       optionsOverlayOpacity.setValue(0);
@@ -775,6 +919,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       if (!incomingId || incomingId === currentId) {
         perfLog('trigger:ledger:updated -> loadData', {incomingId, currentId});
         loadData();
+        loadUnifiedTimeline(conversationId || null);
       }
     });
 
@@ -814,7 +959,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           },
         );
       }
-      if (cachedTimeline) {
+      if (cachedTimeline && !historyPageRef.current?.hasNewer) {
         hydrateTimelineFromCache(cachedTimeline);
       }
       const cacheUpdatedAt = Math.max(
@@ -842,8 +987,8 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       perfLog('trigger:focus -> loadData');
       if (!cacheFresh || conversationVersionChanged) {
         blinkLog('focus-load-path', {mode: 'fresh-load', contactId: contactRecordId});
-        loadData();
-        hydratePersistedConversationTimeline('focus').catch(error => {
+        loadDataRef.current?.();
+        hydratePersistedConversationTimelineRef.current?.('focus')?.catch(error => {
           if (__DEV__) {
             console.log('[LEDGER_IDENTITY_DIAG][TIMELINE_HYDRATE_ERROR]', {
               reason: 'focus',
@@ -863,8 +1008,6 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
 
     const onBlur = navigation.addListener('blur', () => {
       isScreenFocusedRef.current = false;
-      setSoftInputHeight(0);
-      setShouldHideActionButtons(false);
       Keyboard.dismiss();
       perfLog('ledger-detail:blur-reset');
     });
@@ -879,7 +1022,6 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     perfTraceId,
     tapAt,
     conversationVersion,
-    hydratePersistedConversationTimeline,
     hydrateTimelineFromCache,
   ]);
 
@@ -943,35 +1085,57 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     }
     let isActive = true;
     (async () => {
-      const preservedConversationId = await hydratePersistedConversationTimeline(
+      const preservedConversationId = await hydratePersistedConversationTimelineRef.current?.(
         'non-app-user-fallback',
       );
       if (!isActive || preservedConversationId) {
         return;
       }
-      loadUnifiedTimeline(null);
+      loadUnifiedTimelineRef.current?.(null);
     })();
     return () => {
       isActive = false;
     };
-  }, [conversationId, hydratePersistedConversationTimeline, isAppUser]);
+  }, [conversationId, isAppUser]);
 
 
   useEffect(() => {
+    const syncIfActive = () => {
+      if (!isScreenFocusedRef.current || AppState.currentState !== 'active') {
+        return;
+      }
+      if (conversationId && isAppUser === true) {
+        void recoverDeliveryInbox().catch(error => {
+          console.warn('Active chat inbox sync failed:', error?.message || error);
+        });
+      }
+      runPendingSync('app-active');
+    };
+    if (conversationId && isAppUser === true && isScreenFocusedRef.current && AppState.currentState === 'active') {
+      void recoverDeliveryInbox().catch(error => {
+        console.warn('Active chat inbox sync failed:', error?.message || error);
+      });
+    }
     const appStateSub = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') {
-        runPendingSync('app-active');
+        syncIfActive();
       }
     });
-    return () => appStateSub.remove();
+    return () => {
+      appStateSub.remove();
+    };
   }, [conversationId, isAppUser]);
 
   useEffect(() => {
     let unsubscribe = null;
+    let lastConnected = null;
     try {
       const NetInfo = require('@react-native-community/netinfo');
       unsubscribe = NetInfo.addEventListener(state => {
-        if (state?.isConnected) {
+        const isConnected = Boolean(state?.isConnected);
+        const wasOffline = lastConnected === false;
+        lastConnected = isConnected;
+        if (isConnected && wasOffline) {
           runPendingSync('network-reconnect');
         }
       });
@@ -1031,13 +1195,17 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     };
     loadSyncPreference();
   }, [getSyncAllEntriesStorageKey]);
-  const loadUnifiedTimeline = async (convId = null, {force = false} = {}) => {
+  const loadUnifiedTimeline = async (convId = null, {force = false, forceLatest = false} = {}) => {
     if (!contactRecordId) {
       return;
     }
 
     const timelineKey = `${contactRecordId}:${String(convId || 'null')}`;
     const now = Date.now();
+    if (!forceLatest && historyPageRef.current?.key === timelineKey && historyPageRef.current?.hasNewer) {
+      lastConversationVersionLoadedRef.current = conversationVersion;
+      return;
+    }
     if (!force && lastTimelineKeyRef.current === timelineKey &&
         conversationVersion === lastConversationVersionLoadedRef.current &&
         now - lastTimelineAtRef.current < 220) {
@@ -1064,16 +1232,26 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       perfId,
       previousCount: unifiedTimeline.length,
     });
-    setTimelineLoading(true);
+    if (!hasLoadedTimelineRef.current) {
+      setTimelineLoading(true);
+    }
     perfLog('loadUnifiedTimeline:start', {perfId, convId: convId || null, timelineKey});
 
     try {
       const page = loadChatHistoryPage({contactRecordId, conversationId: convId, limit: pageSize});
       if (historyPageRef.current !== ticket) return;
-      historyPageRef.current = {...ticket, cursor: page.cursor, hasMore: page.hasMore};
+      historyPageRef.current = {
+        ...ticket,
+        loadingNewer: false,
+        cursor: page.cursor,
+        hasMore: page.hasMore,
+        newerCursor: null,
+        hasNewer: false,
+      };
       setHasMoreHistory(page.hasMore);
+      setHasNewerHistory(false);
       const sorted = page.items;
-      applyTimelineState(sorted, true);
+      applyTimelineState(sorted, true, convId || null);
       dispatchLedgerDomainAction({
         type: LEDGER_ACTION_TYPES.UPSERT_TIMELINE,
         payload: {
@@ -1115,16 +1293,17 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       setTimelineLoading(false);
     }
   };
+  loadUnifiedTimelineRef.current = loadUnifiedTimeline;
 
   const queueLedgerStateRefresh = useCallback(
     (reason = 'submit-transaction') => {
       const nextConversationId = String(conversationId || '').trim() || null;
       InteractionManager.runAfterInteractions(() => {
-        loadData().catch(error => {
+        loadDataRef.current?.().catch(error => {
           console.error('Failed to refresh ledger base after submit:', error);
         });
         if (nextConversationId) {
-          loadUnifiedTimeline(nextConversationId).catch(error => {
+          loadUnifiedTimelineRef.current?.(nextConversationId).catch(error => {
             console.error('Failed to refresh ledger timeline after submit:', error);
           });
         }
@@ -1135,12 +1314,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         });
       });
     },
-    [contactRecordId, conversationId, loadData, loadUnifiedTimeline, perfLog],
+    [contactRecordId, conversationId, perfLog],
   );
 
   const {
     loadCachedChatIdentity,
     handleSendMessage: chatHandleSendMessage,
+    handleSendMediaMessage: chatHandleSendMediaMessage,
     mapContactToAppUser: chatMapContactToAppUser,
     resolvePeerUserIdForSync: chatResolvePeerUserIdForSync,
   } = useLedgerChatController({
@@ -1167,10 +1347,30 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     perfLog,
     emitContactUpdate,
     persistDraftContactOnce,
+    onCanonicalContactUpgrade: upgradedContact => {
+      if (upgradedContact?.recordID) {
+        navigation.setParams({contact: upgradedContact});
+      }
+    },
   });
   const chatSendHandlerRef = useRef(chatHandleSendMessage);
   chatSendHandlerRef.current = chatHandleSendMessage;
-  const retryChatMessage = useCallback(record => chatSendHandlerRef.current(record), []);
+  const chatSendMediaHandlerRef = useRef(chatHandleSendMediaMessage);
+  chatSendMediaHandlerRef.current = chatHandleSendMediaMessage;
+  const retryChatMessage = useCallback(record => {
+    if (record?.messageType === 'image' || record?.messageType === 'voice') {
+      return chatSendMediaHandlerRef.current?.({
+        conversationId: record.conversationId,
+        messageId: record.messageId,
+        messageType: record.messageType,
+        mediaPath: record.imageUri,
+        text: record.text,
+        mediaDurationMs: record.mediaDurationMs || 0,
+        pressedAt: record.pressedAt,
+      });
+    }
+    return chatSendHandlerRef.current?.(record);
+  }, []);
 
   const loadOlderHistory = useCallback(async () => {
     const pageState = historyPageRef.current;
@@ -1193,13 +1393,71 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     }
   }, [contactRecordId, conversationId, showToast]);
 
-  // Map contact to app user on screen open or contact change
+  const loadNewerHistory = useCallback(async () => {
+    const pageState = historyPageRef.current;
+    const key = `${contactRecordId}:${String(conversationId || 'null')}`;
+    if (!pageState || pageState.key !== key || !pageState.hasNewer || pageState.loadingNewer) return;
+    pageState.loadingNewer = true;
+    try {
+      const page = loadNewerChatHistoryPage({
+        contactRecordId,
+        conversationId,
+        after: pageState.newerCursor,
+        limit: 50,
+      });
+      if (historyPageRef.current !== pageState) return;
+      historyPageRef.current = {
+        ...pageState,
+        newerCursor: page.newerCursor,
+        hasNewer: page.hasNewer,
+        loadingNewer: false,
+      };
+      setHasNewerHistory(page.hasNewer);
+      if (page.items.length) {
+        setUnifiedTimeline(prev => appendChatHistoryPage(prev, page.items));
+      }
+    } catch (error) {
+      console.error('Newer history load failed:', error);
+    } finally {
+      pageState.loadingNewer = false;
+    }
+  }, [contactRecordId, conversationId]);
+
+  const conversationIdForAnchorRef = useRef(conversationId);
+  conversationIdForAnchorRef.current = conversationId;
+
   useEffect(() => {
-    if (!contact?.recordID) {
+    const saveAnchorIfScrolled = () => {
+      const {offset, anchor} = scrollStateRef.current || {};
+      if (offset >= 120 && anchor?.anchorId) {
+        writeContactScrollAnchor(contactRecordId, {
+          ...anchor,
+          conversationId: conversationIdForAnchorRef.current || null,
+        });
+      } else {
+        clearContactScrollAnchor(contactRecordId);
+      }
+    };
+    const blurSub = navigation.addListener('blur', saveAnchorIfScrolled);
+    return () => {
+      blurSub?.();
+      saveAnchorIfScrolled();
+    };
+  }, [contactRecordId, navigation]);
+
+  const mappedContactRecordIdRef = useRef('');
+  const chatMapContactToAppUserRef = useRef(chatMapContactToAppUser);
+  chatMapContactToAppUserRef.current = chatMapContactToAppUser;
+
+  // Map contact to app user once per contact record on screen open or contact change
+  useEffect(() => {
+    const nextRecordId = String(contact?.recordID || '').trim();
+    if (!nextRecordId || mappedContactRecordIdRef.current === nextRecordId) {
       return;
     }
-    chatMapContactToAppUser();
-  }, [contact?.recordID, chatMapContactToAppUser]);
+    mappedContactRecordIdRef.current = nextRecordId;
+    chatMapContactToAppUserRef.current?.();
+  }, [contact?.recordID]);
 
   const hydratePersistedConversationTimeline = useCallback(async reason => {
     const activeConversationId = String(conversationId || '').trim();
@@ -1247,6 +1505,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     route?.params?.initialConversationId,
     setConversationId,
   ]);
+  hydratePersistedConversationTimelineRef.current = hydratePersistedConversationTimeline;
 
   const {
     loadLedgerBaseData,
@@ -1296,6 +1555,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         applyTimelineState(
           Array.isArray(timelineState.items) ? timelineState.items : [],
           timelineState.hasLoaded === true,
+          timelineState.conversationId || null,
         );
       }
     };
@@ -1328,45 +1588,98 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     return item?.timestamp || null;
   };
 
-  const timelineForList = useMemo(() => {
-    const items = unifiedTimeline || [];
-    return items.map((item, index) => {
-      const currentTs = getTimelineItemTimestamp(item);
-      if (!currentTs) {
-        return {...item, showDate: false};
-      }
-      const currentDateKey = new Date(currentTs).toDateString();
-      const nextItem = items[index + 1];
-      const nextTs = getTimelineItemTimestamp(nextItem);
-      const nextDateKey = nextTs ? new Date(nextTs).toDateString() : null;
-      const showDate = !nextDateKey || currentDateKey !== nextDateKey;
-      return {...item, showDate};
-    });
-  }, [unifiedTimeline]);
+  const dragSelectControllerRef = useRef(null);
 
   const {
     isSelectionMode,
-    selectedMessageIds,
+    selectionType,
+    selectedIds,
     selectedCount,
     clearSelectionMode,
     enterSelectionMode,
-    toggleMessageSelection,
-    handleCopySelectedMessages,
-    handleDeleteSelectedMessages,
+    selectRange,
+    toggleItemSelection,
+    handleCopySelected,
+    handleDeleteSelected,
   } = useLedgerSelectionMode({
     onMessagesDeleted,
-    timelineForList,
+    timelineForList: unifiedTimeline,
     currentUserId,
     getContactFirstName: () => getContactFirstName(),
     formatTimeLabel: value => formatTimeLabel(value),
+    formatDateLabel: value => formatDateLabel(value),
+    formatCurrency: value => formatCurrency(value),
     showToast,
     setLoading,
     deleteMessagesHard,
+    deleteTransaction,
+    canDeleteTransaction,
+    syncTransactionMutationEvent: (txn, op) => syncTransactionMutationEventRef.current?.(txn, op),
     conversationId,
+    resolvePeerUserId: () => chatResolvePeerUserIdForSync(),
     getLatestConversationMessage,
     updateConversation,
+    loadData: () => loadDataRef.current?.(),
     loadUnifiedTimeline,
   });
+
+  const startDragSelection = useCallback(
+    (type, itemId) => {
+      const isEntering = selectionType === null;
+      const baseIds = selectionType === type ? selectedIds : {};
+      enterSelectionMode(type, itemId);
+      if (isEntering) {
+        const filtered = (unifiedTimeline || []).filter(item => item?.type === type);
+        const anchorIdx = filtered.findIndex(item => {
+          const id =
+            type === 'message'
+              ? String(item?.data?.message_id || item?.data?.id || '').trim()
+              : String(item?.data?.id || '').trim();
+          return id === String(itemId || '').trim();
+        });
+        if (anchorIdx >= 0) {
+          requestAnimationFrame(() => {
+            try {
+              listRef?.current?.scrollToIndex?.({
+                index: anchorIdx,
+                viewPosition: 0.45,
+                animated: false,
+              });
+            } catch (_) {
+              // Handled by onScrollToIndexFailed fallback.
+            }
+          });
+        }
+      }
+      dragSelectControllerRef.current?.beginDrag?.(type, itemId, baseIds);
+    },
+    [enterSelectionMode, listRef, selectedIds, selectionType, unifiedTimeline],
+  );
+
+  const timelineForList = useMemo(() => {
+    const rawItems = unifiedTimeline || [];
+    const items = selectionType
+      ? rawItems.filter(item => item?.type === selectionType)
+      : rawItems;
+    return items.map((item, index) => {
+      const currentTs = getTimelineItemTimestamp(item);
+      const nextItem = items[index + 1];
+      const nextTs = getTimelineItemTimestamp(nextItem);
+      const currentDateKey = currentTs ? new Date(currentTs).toDateString() : null;
+      const nextDateKey = nextTs ? new Date(nextTs).toDateString() : null;
+      const showDate = Boolean(currentTs) && (!nextDateKey || currentDateKey !== nextDateKey);
+      const isOldestItem = index === items.length - 1;
+      const isGroupedWithPrev =
+        !isOldestItem &&
+        item?.type === 'message' &&
+        nextItem?.type === 'message' &&
+        !showDate &&
+        Boolean(item.data?.sender_id) &&
+        item.data.sender_id === nextItem.data?.sender_id;
+      const timelineSpacing = isOldestItem ? 'none' : isGroupedWithPrev ? 'grouped' : 'spaced';
+      return {...item, showDate, timelineSpacing};
+    });
+  }, [selectionType, unifiedTimeline]);
 
   useEffect(() => {
     const backSub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -1415,7 +1728,18 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     if (!contactRecordId) {
       return;
     }
-    let isActive = true;
+    if (hydratedContactRecordIdRef.current === contactRecordId) {
+      writeContactBaseCache(contactRecordId, initialSnapshot.transactions, initialSnapshot.balance);
+      if (!initialSnapshot.hasNewer) {
+        writeContactTimelineCache(
+          contactRecordId,
+          initialSnapshot.timeline,
+          initialSnapshot.loadedConversationId,
+        );
+      }
+      return;
+    }
+    hydratedContactRecordIdRef.current = contactRecordId;
     const cachedBase = readContactBaseCache(contactRecordId);
     const cachedTimeline = readContactTimelineCache(contactRecordId);
     lastTimelineKeyRef.current = '';
@@ -1430,14 +1754,15 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           transactionCount: 0,
         },
       );
+    } else {
+      loadData();
     }
-    hydrateTimelineFromCache(cachedTimeline);
-
-    return () => {
-      isActive = false;
-    };
+    if (cachedTimeline && !historyPageRef.current?.hasNewer) {
+      hydrateTimelineFromCache(cachedTimeline);
+    } else if (!historyPageRef.current?.hasNewer) {
+      loadUnifiedTimeline(conversationId || null);
+    }
   }, [
-    chatMapContactToAppUser,
     contactRecordId,
     hydrateTimelineFromCache,
   ]);
@@ -1489,6 +1814,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       dataLoadInFlightRef.current = false;
     }
   }, [contact, contactRecordId, conversationId, loadLedgerBaseData, perfLog]);
+  loadDataRef.current = loadData;
 
   const getContactName = () => {
     if (contact?.savedName) {
@@ -1596,8 +1922,14 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           return;
         }
 
-        const cachedRaw = await AsyncStorage.getItem(DEVICE_CONTACTS_CACHE_KEY);
-        const cachedContacts = cachedRaw ? JSON.parse(cachedRaw) : [];
+        let cachedContacts = cachedDeviceContactsList;
+        if (!Array.isArray(cachedContacts)) {
+          const cachedRaw = await AsyncStorage.getItem(DEVICE_CONTACTS_CACHE_KEY);
+          cachedContacts = cachedRaw ? JSON.parse(cachedRaw) : [];
+          if (Array.isArray(cachedContacts)) {
+            cachedDeviceContactsList = cachedContacts;
+          }
+        }
         if (!Array.isArray(cachedContacts) || !cachedContacts.length) {
           if (isActive) {
             setHeaderPhone('');
@@ -1753,6 +2085,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     const action = result.action;
     const amountValue = Number(result.amount);
     const noteText = String(result.note || '');
+    const imageUri = String(result.imageUri || '');
     const entryDateIso = result.entryDateIso ? String(result.entryDateIso) : null;
 
     if ((action !== 'paid' && action !== 'get') || !amountValue || amountValue <= 0) {
@@ -1765,6 +2098,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       action,
       amountValue,
       hasNote: Boolean(noteText.trim()),
+      hasImage: Boolean(imageUri),
     });
 
     // Match dashboard AmountEntry behavior: direct ledger entry save, no modal/default branching.
@@ -1777,6 +2111,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         transactionType: 'get',
         amount: amountValue,
         note: noteText,
+        imageUri,
         entryDateIso,
       });
       return;
@@ -1786,6 +2121,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       transactionType: 'paid',
       amount: amountValue,
       note: noteText,
+      imageUri,
       entryDateIso,
     });
   };
@@ -1922,16 +2258,6 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       'Edit Restricted',
       "Remark can't be edited because you are not the creator."
     );
-  };
-
-  const canDeleteTransaction = txn => {
-    if (!txn) {
-      return false;
-    }
-    if (Number(txn.is_deleted) === 1) {
-      return false;
-    }
-    return txn.id !== null && txn.id !== undefined;
   };
 
   const isOwnLedgerTransaction = txn => {
@@ -2073,6 +2399,61 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     setOptionsVisible(false);
   };
 
+  const syncTransactionMutationEvent = async (txn, op = 'update') => {
+    try {
+      if (!syncAllEntriesEnabled || !contact?.recordID || !txn) {
+        return;
+      }
+      const resolvedSourceUserId = String(
+        currentUserId || (await AsyncStorage.getItem('firebaseUid')) || '',
+      ).trim();
+      const resolvedPeerUserId = await chatResolvePeerUserIdForSync();
+      if (!resolvedSourceUserId || !resolvedPeerUserId) {
+        return;
+      }
+      const canonicalOrigin = await resolveCanonicalOriginForTransaction(txn);
+      if (
+        !canonicalOrigin?.canonicalSourceUserId ||
+        !canonicalOrigin?.canonicalOriginTxnId
+      ) {
+        return;
+      }
+      const encodedOriginTxnId = encodeCanonicalOriginTxnId(
+        canonicalOrigin.canonicalSourceUserId,
+        canonicalOrigin.canonicalOriginTxnId,
+      );
+      const builder =
+        op === 'delete'
+          ? buildLedgerDeleteEvent
+          : op === 'create'
+          ? buildLedgerCreateEvent
+          : buildLedgerUpdateEvent;
+      const syncEvent = builder({
+        originTxnId: encodedOriginTxnId,
+        sourceUserId: resolvedSourceUserId,
+        peerUserId: resolvedPeerUserId,
+        contactRecordId: contact.recordID,
+        type: txn.type === 'get' ? 'get' : 'paid',
+        amount: Math.abs(Number(txn.amount || 0)),
+        note: String(txn.note || ''),
+        editHistory: parseLedgerEditHistory(txn),
+        timestamp: Number(txn.transaction_date || Date.now()) || Date.now(),
+        createdAt: Number(txn.created_at || 0) || Date.now(),
+      });
+      await sendLedgerEvent({
+        ...syncEvent,
+        idempotencyKey: `ledger-${op}:${resolvedSourceUserId}:${canonicalOrigin.canonicalSourceUserId}:${canonicalOrigin.canonicalOriginTxnId}:${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 8)}`,
+        syncMode: 'single_entry',
+        silentSync: true,
+      });
+    } catch (syncError) {
+      console.error(`[LEDGER_SYNC] failed to sync ${op} event:`, syncError);
+    }
+  };
+  syncTransactionMutationEventRef.current = syncTransactionMutationEvent;
+
   const handleSaveEditAmount = async () => {
     if (!selectedTransaction) {
       return;
@@ -2091,55 +2472,14 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     setLoading(true);
     try {
       await updateLedgerTransactionAmount(selectedTransaction.id, nextAmount, nextEditCount);
-
-      try {
-        if (syncAllEntriesEnabled && contact?.recordID) {
-          const resolvedSourceUserId = String(
-            currentUserId || (await AsyncStorage.getItem('firebaseUid')) || '',
-          ).trim();
-          const resolvedPeerUserId = await chatResolvePeerUserIdForSync();
-          if (resolvedSourceUserId && resolvedPeerUserId) {
-            const updatedTxn = getLedgerTransactionById(selectedTransaction.id) || selectedTransaction;
-            const canonicalOrigin = await resolveCanonicalOriginForTransaction(updatedTxn);
-            if (
-              canonicalOrigin?.canonicalSourceUserId &&
-              canonicalOrigin?.canonicalOriginTxnId
-            ) {
-              const encodedOriginTxnId = encodeCanonicalOriginTxnId(
-                canonicalOrigin.canonicalSourceUserId,
-                canonicalOrigin.canonicalOriginTxnId,
-              );
-              const syncEvent = buildLedgerCreateEvent({
-                originTxnId: encodedOriginTxnId,
-                sourceUserId: resolvedSourceUserId,
-                peerUserId: resolvedPeerUserId,
-                contactRecordId: contact.recordID,
-                type: updatedTxn.type === 'get' ? 'get' : 'paid',
-                amount: Math.abs(Number(updatedTxn.amount || 0)),
-                note: String(updatedTxn.note || ''),
-                editHistory: parseLedgerEditHistory(updatedTxn),
-                timestamp: Number(updatedTxn.transaction_date || Date.now()) || Date.now(),
-                createdAt: Number(updatedTxn.created_at || 0) || Date.now(),
-              });
-              await sendLedgerEvent({
-                ...syncEvent,
-                idempotencyKey: `ledger-edit:${resolvedSourceUserId}:${canonicalOrigin.canonicalSourceUserId}:${canonicalOrigin.canonicalOriginTxnId}:${Date.now()}_${Math.random()
-                  .toString(36)
-                  .slice(2, 8)}`,
-                syncMode: 'single_entry',
-                silentSync: true,
-              });
-            }
-          }
-        }
-      } catch (syncError) {
-        console.error('[LEDGER_SYNC] failed to sync edited amount event:', syncError);
-      }
+      const updatedTxn = getLedgerTransactionById(selectedTransaction.id) || selectedTransaction;
+      await syncTransactionMutationEvent(updatedTxn, 'update');
 
       setEditAmountVisible(false);
       setEditAmount('');
       setSelectedTransaction(null);
       await loadData();
+      await loadUnifiedTimeline(conversationId || null);
     } catch (error) {
       console.error('Failed to update amount:', error);
       themedAlert('Error', 'Failed to update amount. Please try again.');
@@ -2156,13 +2496,20 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       showToast('Edit not allowed.', 'error');
       return;
     }
+    const nextRemark = editRemark.trim();
     setLoading(true);
     try {
-      await updateLedgerTransactionNote(selectedTransaction.id, editRemark.trim());
+      await updateLedgerTransactionNote(selectedTransaction.id, nextRemark);
+      const updatedTxn = getLedgerTransactionById(selectedTransaction.id) || {
+        ...selectedTransaction,
+        note: nextRemark,
+      };
+      await syncTransactionMutationEvent(updatedTxn, 'update');
       setEditRemarkVisible(false);
       setEditRemark('');
       setSelectedTransaction(null);
       await loadData();
+      await loadUnifiedTimeline(conversationId || null);
     } catch (error) {
       console.error('Failed to update remark:', error);
       themedAlert('Error', 'Failed to update remark. Please try again.');
@@ -2175,6 +2522,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     if (!selectedTransaction || !canDeleteTransaction(selectedTransaction)) {
       return;
     }
+    const targetTxn = selectedTransaction;
     themedAlert('Delete Entry', 'Are you sure you want to delete this entry?', [
       {text: 'Cancel', style: 'cancel'},
       {
@@ -2183,9 +2531,11 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         onPress: async () => {
           setLoading(true);
           try {
-            await deleteTransaction(selectedTransaction.id);
+            await deleteTransaction(targetTxn.id);
+            await syncTransactionMutationEvent(targetTxn, 'delete');
             closeTransactionMenu();
             await loadData();
+            await loadUnifiedTimeline(conversationId || null);
           } catch (error) {
             console.error('Failed to delete transaction:', error);
             themedAlert('Error', 'Failed to delete entry.');
@@ -2395,37 +2745,200 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     contact?.recordID,
   ]);
 
-  const renderChatMessage = (message, userId, showDate) => {
-    const messageId = getMessageId(message);
-    return (
-      <LedgerMessageBubble
-        messageId={messageId}
-        timestamp={message.timestamp}
-        text={message.message_text}
-        deliveryStatusValue={message.delivery_status}
-        onRetry={retryChatMessage}
-        ownerId={message.sender_id}
-        receiverId={message.receiver_id}
-        conversationId={message.conversation_id || conversationId}
-        isSent={message.sender_id === userId}
-        isSelected={Boolean(messageId && selectedMessageIds[messageId])}
-        isSelectionMode={isSelectionMode}
-        showDate={showDate}
-        styles={styles}
-        colors={colors}
-        enterSelectionMode={enterSelectionMode}
-        toggleMessageSelection={toggleMessageSelection}
-      />
-    );
-  };
+  const handleBubbleImagePress = useCallback(uri => {
+    setPreviewImageUri(uri);
+  }, []);
 
-  const renderTimelineItem = (item) => {
+  const handleBubbleEnterSelection = useCallback(
+    id => {
+      startDragSelection('message', id);
+    },
+    [startDragSelection],
+  );
+
+  const handleBubbleToggleSelection = useCallback(
+    id => {
+      toggleItemSelection('message', id);
+    },
+    [toggleItemSelection],
+  );
+
+  const handleVoicePlayed = useCallback(messageId => {
+    const id = String(messageId || '').trim();
+    if (!id) {
+      return;
+    }
+    try {
+      markMessagePlayed(id);
+    } catch {
+      // Ignore DB update errors
+    }
+    setUnifiedTimeline(prev => {
+      if (!Array.isArray(prev)) {
+        return prev;
+      }
+      let changed = false;
+      const next = prev.map(item => {
+        if (
+          item?.type === 'message' &&
+          getMessageId(item.data) === id &&
+          !item.data?.is_played
+        ) {
+          changed = true;
+          return {...item, data: {...item.data, is_played: 1}};
+        }
+        return item;
+      });
+      return changed ? next : prev;
+    });
+  }, [getMessageId]);
+
+  useEffect(() => {
+    return subscribeVoicePlaybackComplete(async completedAbsPath => {
+      if (!isScreenFocusedRef.current || !completedAbsPath) {
+        return;
+      }
+      const rows = timelineRowsRef.current;
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return;
+      }
+      const currentIdx = rows.findIndex(
+        item =>
+          item?.type === 'message' &&
+          item?.data?.message_type === 'voice' &&
+          item?.data?.image_uri &&
+          toAbsoluteMediaPath(item.data.image_uri) === completedAbsPath,
+      );
+      if (currentIdx <= 0) {
+        return;
+      }
+      const currentUid = getAuth().currentUser?.uid || '';
+      for (let i = currentIdx - 1; i >= 0; i -= 1) {
+        const candidate = rows[i];
+        if (
+          candidate?.type === 'message' &&
+          candidate?.data?.message_type === 'voice' &&
+          candidate?.data?.image_uri
+        ) {
+          const res = await toggleVoicePlayback(candidate.data.image_uri);
+          if (res?.ok) {
+            const nextId = getMessageId(candidate.data);
+            if (nextId && candidate.data.sender_id !== currentUid && !candidate.data.is_played) {
+              handleVoicePlayed(nextId);
+            }
+            break;
+          }
+          if (res?.reason !== 'missing_file') {
+            break;
+          }
+        }
+      }
+    });
+  }, [getMessageId, handleVoicePlayed]);
+
+  const renderChatMessage = useCallback(
+    (message, userId, showDate, timelineSpacing) => {
+      const messageId = getMessageId(message);
+      return (
+        <LedgerMessageBubble
+          messageId={messageId}
+          timestamp={message.timestamp}
+          text={message.message_text}
+          messageType={message.message_type || 'text'}
+          imageUri={message.image_uri || ''}
+          mediaDurationMs={Number(message.media_duration_ms) || 0}
+          isPlayed={Boolean(message.is_played)}
+          deliveryStatusValue={message.delivery_status}
+          onRetry={retryChatMessage}
+          onImagePress={handleBubbleImagePress}
+          onVoicePlayed={handleVoicePlayed}
+          ownerId={message.sender_id}
+          receiverId={message.receiver_id}
+          conversationId={message.conversation_id || conversationId}
+          isSent={message.sender_id === userId}
+          isSelected={Boolean(messageId && selectedIds[messageId])}
+          isSelectionMode={isSelectionMode}
+          showDate={showDate}
+          timelineSpacing={timelineSpacing}
+          styles={styles}
+          colors={colors}
+          enterSelectionMode={handleBubbleEnterSelection}
+          toggleMessageSelection={handleBubbleToggleSelection}
+        />
+      );
+    },
+    [
+      colors,
+      conversationId,
+      getMessageId,
+      handleBubbleEnterSelection,
+      handleBubbleImagePress,
+      handleBubbleToggleSelection,
+      handleVoicePlayed,
+      isSelectionMode,
+      retryChatMessage,
+      selectedIds,
+      styles,
+    ],
+  );
+
+  const handleClosePreviewModal = useCallback(() => {
+    setPreviewImageUri('');
+  }, []);
+
+  const handleHeaderBackPress = useCallback(() => {
+    perfLog('back:header-press', {
+      shouldHideActionButtons,
+    });
+    chatInputRef.current?.blur?.();
+    Keyboard.dismiss();
+    setShouldHideActionButtons(false);
+    handleDirectBackNavigation();
+  }, [handleDirectBackNavigation, perfLog, setShouldHideActionButtons, shouldHideActionButtons]);
+
+  const handleSoftInputHeightChangeWithScroll = useCallback(
+    event => {
+      handleSoftInputHeightChange(event);
+      const nextHeight = Math.max(0, event?.nativeEvent?.softInputHeight || 0);
+      if (nextHeight === 0) {
+        setShouldHideActionButtons(false);
+      }
+    },
+    [handleSoftInputHeightChange, setShouldHideActionButtons],
+  );
+
+  const handleSoftInputShownWithScroll = useCallback(() => {
+    handleSoftInputShown();
+    scrollToLatest('softinput-shown-sync', 60);
+  }, [handleSoftInputShown, scrollToLatest]);
+
+  const handleSendTextWithScroll = useCallback(
+    record => {
+      const result = chatHandleSendMessage(record);
+      if (record?.consumed && !record?.failure) {
+        scrollToLatest('send-message');
+      }
+      return result;
+    },
+    [chatHandleSendMessage, scrollToLatest],
+  );
+
+  const handleSendMediaWithScroll = useCallback(
+    payload => {
+      const result = chatHandleSendMediaMessage(payload);
+      scrollToLatest('send-media');
+      return result;
+    },
+    [chatHandleSendMediaMessage, scrollToLatest],
+  );
+
+  const renderTimelineItem = useCallback((item) => {
     if (!item) {
       return null;
     }
 
     if (item.type === 'message') {
-      return renderChatMessage(item.data, currentUserId, item.showDate);
+      return renderChatMessage(item.data, currentUserId, item.showDate, item.timelineSpacing);
     }
 
     const transaction = item.data;
@@ -2436,17 +2949,21 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     const amountValue = Number(transaction.amount) || 0;
     const isPaid = transaction.type === 'paid';
     const isDeleted = Number(transaction.is_deleted) === 1;
+    const txnId = String(transaction?.id || '').trim();
+    const isTxnSelected = Boolean(selectionType === 'transaction' && txnId && selectedIds[txnId]);
     const isOwnTransaction = isOwnLedgerTransaction(transaction);
     const ownerBadgeLabel = isOwnTransaction ? 'You' : getContactFirstName();
     const hasSyncedTag = String(transaction.sync_tag || '').toLowerCase() === 'synced';
     const hasBackdatedTag = isBackdatedTransaction(transaction);
     const editHistory = parseLedgerEditHistory(transaction);
+    const txnImageFileUri = !isDeleted ? toMediaFileUri(transaction.image_uri) : null;
+    const isTxnImageMissing = Boolean(txnImageFileUri && failedTxnImageIds[txnId]);
     const createdOnLabel = hasBackdatedTag
       ? formatDateLabel(transaction.created_at)
       : '';
 
     return (
-      <View>
+      <View style={item.timelineSpacing === 'spaced' ? styles.timelineItemSpaced : null}>
         {item.showDate && (
           <View style={styles.datePill}>
             <Text style={styles.datePillText}>
@@ -2458,31 +2975,53 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           style={[styles.chatRow, isPaid && styles.chatRowDebit]}
           {...getDeletedTapEffectProps(
             isDeleted,
-            () => openTransactionMenu(transaction),
+            () => {
+              if (selectionType === 'transaction') {
+                if (txnId) toggleItemSelection('transaction', txnId);
+              } else {
+                openTransactionMenu(transaction);
+              }
+            },
           )}
+          onLongPress={
+            !isDeleted && txnId ? () => startDragSelection('transaction', txnId) : undefined
+          }
+          onPress={
+            !isDeleted
+              ? () => {
+                  if (selectionType === 'transaction') {
+                    if (txnId) toggleItemSelection('transaction', txnId);
+                  } else {
+                    openTransactionMenu(transaction);
+                  }
+                }
+              : undefined
+          }
           delayLongPress={250}>
+          <View
+            style={[
+              styles.messageSelectableRow,
+              isPaid ? styles.messageSelectableRowReceived : styles.messageSelectableRowSent,
+            ]}>
+            {selectionType === 'transaction' ? (
+              <View
+                style={[
+                  styles.messageSelectionDot,
+                  isTxnSelected && styles.messageSelectionDotSelected,
+                ]}>
+                {isTxnSelected ? (
+                  <Icon name="checkmark" size={12} color={colors.white} />
+                ) : null}
+              </View>
+            ) : null}
           <View
             style={[
               styles.chatBubble,
               isPaid ? styles.chatBubbleDebit : styles.chatBubbleCredit,
               isDeleted && deletedUiStyles.bubble,
+              isTxnSelected && styles.txnBubbleSelected,
             ]}>
             <View style={styles.chatHeader}>
-              <View
-                style={[
-                  styles.chatIcon,
-                  isPaid && styles.chatIconDebit,
-                  isDeleted && deletedUiStyles.iconContainer,
-                ]}>
-                <Icon
-                  name={isPaid ? 'arrow-up' : 'arrow-down'}
-                  size={16}
-                  color={getDeletedIconColor(
-                    isDeleted,
-                    isPaid ? colors.error : colors.success,
-                  )}
-                />
-              </View>
               <Text
                 style={withDeletedStyle(
                   isDeleted,
@@ -2492,34 +3031,14 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                 {`${isPaid ? '-' : '+'} ${formatCurrency(amountValue)}`}
               </Text>
               <View style={styles.chatHeaderRight}>
-                <View style={styles.chatHeaderMetaRow}>
-                  <View
-                    style={withDeletedStyle(
-                      isDeleted,
-                      [
-                        styles.ownerBadge,
-                        isOwnTransaction ? styles.ownerBadgeYou : styles.ownerBadgeOther,
-                      ],
-                      deletedUiStyles.mutedBadge,
-                    )}>
-                    <Text
-                      style={withDeletedStyle(
-                        isDeleted,
-                        [
-                          styles.ownerBadgeText,
-                          isOwnTransaction
-                            ? styles.ownerBadgeTextYou
-                            : styles.ownerBadgeTextOther,
-                        ],
-                        deletedUiStyles.mutedText,
-                      )}>
-                      {ownerBadgeLabel}
-                    </Text>
-                  </View>
-                  <Text style={styles.chatTime}>
-                    {formatTimeLabel(transaction.transaction_date)}
-                  </Text>
-                </View>
+                <Text
+                  style={withDeletedStyle(
+                    isDeleted,
+                    [styles.chatTime, styles.chatTimeSent],
+                    deletedUiStyles.mutedText,
+                  )}>
+                  {`${ownerBadgeLabel} • ${formatTimeLabel(transaction.transaction_date)}`}
+                </Text>
                 {hasSyncedTag ? (
                   <View
                     style={withDeletedStyle(
@@ -2574,6 +3093,36 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
             ) : transaction.note ? (
               <Text style={styles.chatRemark}>{transaction.note}</Text>
             ) : null}
+            {txnImageFileUri ? (
+              isTxnImageMissing ? (
+                <View style={styles.txnReceiptMissing}>
+                  <Icon name="image-outline" size={14} color={colors.text.secondary} />
+                  <Text style={styles.txnReceiptMissingText}>Bill photo unavailable</Text>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  activeOpacity={0.88}
+                  style={styles.txnReceiptWrap}
+                  onPress={() => {
+                    if (selectionType === 'transaction') {
+                      if (txnId) toggleItemSelection('transaction', txnId);
+                      return;
+                    }
+                    setPreviewImageUri(txnImageFileUri);
+                  }}>
+                  <Image
+                    source={{uri: txnImageFileUri}}
+                    style={styles.txnReceiptImage}
+                    resizeMode="cover"
+                    onError={() => {
+                      if (txnId) {
+                        setFailedTxnImageIds(prev => (prev[txnId] ? prev : {...prev, [txnId]: true}));
+                      }
+                    }}
+                  />
+                </TouchableOpacity>
+              )
+            ) : null}
             {!isDeleted && editHistory.length > 1 ? (
               <Text style={styles.editHistoryText}>
                 {`edited amount: ${editHistory
@@ -2581,6 +3130,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                   .join(' -> ')}`}
               </Text>
             ) : null}
+          </View>
           </View>
           <View style={[styles.chatMeta, isPaid && styles.chatMetaDebit]}>
             <Text style={styles.chatBalance}>
@@ -2590,15 +3140,28 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         </TapEffect>
       </View>
     );
-  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    balanceAfterById,
+    colors,
+    currentUserId,
+    failedTxnImageIds,
+    renderChatMessage,
+    selectedIds,
+    selectionType,
+    startDragSelection,
+    styles,
+    toggleItemSelection,
+  ]);
 
   const shouldShowEmptyHistory =
     !timelineLoading &&
+    transactions.length === 0 &&
     timelineForList.length === 0 &&
     ((isAppUser === true &&
       hasLoadedTimeline &&
-      !loadingChat &&
-      Boolean(conversationId)) ||
+      Boolean(conversationId) &&
+      loadedTimelineConversationId === String(conversationId || '').trim()) ||
       (isAppUser === false && hasLoadedTimeline));
   const headerAvatarUri = String(
     contact?.thumbnailPath || appUser?.photoURL || appUser?.photo_url || ''
@@ -2631,21 +3194,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
               styles={styles}
               selectedCount={selectedCount}
               onClearSelection={clearSelectionMode}
-              onCopySelected={handleCopySelectedMessages}
-              onDeleteSelected={handleDeleteSelectedMessages}
+              onCopySelected={handleCopySelected}
+              onDeleteSelected={handleDeleteSelected}
             />
           ) : (
             <LedgerContactHeader
               styles={styles}
-              onBackPress={() => {
-                perfLog('back:header-press', {
-                  shouldHideActionButtons,
-                });
-                chatInputRef.current?.blur?.();
-                Keyboard.dismiss();
-                setShouldHideActionButtons(false);
-                handleDirectBackNavigation();
-              }}
+              onBackPress={handleHeaderBackPress}
               onProfilePress={openContactProfileScreen}
               onMenuPress={handleHeaderMenuPress}
               headerAvatarUri={headerAvatarUri}
@@ -2657,14 +3212,12 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           )}
         </View>
       </TexturedSurface>
-      {!isSelectionMode && (
       <LedgerMetricsBar
         styles={styles}
         balance={balance}
         formatCurrency={formatCurrency}
         formatSignedBalance={formatSignedBalance}
       />
-      )}
       
       <LedgerConversationTimeline
         listRef={listRef}
@@ -2676,11 +3229,19 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         hasMoreHistory={hasMoreHistory}
         loadingOlderHistory={loadingOlderHistory}
         onLoadOlder={loadOlderHistory}
+        hasNewerHistory={hasNewerHistory}
+        onLoadNewer={loadNewerHistory}
+        initialScrollAnchorIndex={initialSnapshot.anchorIndex}
+        scrollStateRef={scrollStateRef}
+        onJumpToLatest={scrollToLatest}
         renderTimelineItem={renderTimelineItem}
+        selectionType={selectionType}
+        dragSelectControllerRef={dragSelectControllerRef}
+        onDragSelectRange={selectRange}
       />
 
       {/* Bottom Buttons */}
-      {!shouldHideActionButtons && !isSelectionMode && (
+      {!shouldHideActionButtons && (
         <LedgerBottomActions
           styles={styles}
           bottomPadding={spacing.md + insets.bottom}
@@ -2700,7 +3261,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       )}
 
       {/* Chat Input (only if app user) */}
-      {isAppUser === true && !isSelectionMode && (
+      {isAppUser === true && (
         <ChatComposer
           styles={styles}
           insetsBottom={insets.bottom}
@@ -2710,22 +3271,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           receiverId={appUser?.firebaseUid || appUser?.userId}
           conversationId={conversationId}
           sendAllowed={Boolean(currentUserId && conversationId && appUser && isInstalledAppUser(appUser))}
-          onSendPress={chatHandleSendMessage}
+          onSendPress={handleSendTextWithScroll}
+          onSendMedia={handleSendMediaWithScroll}
+          showToast={showToast}
           avoidOffset={chatInputAvoidOffset}
           onComposerLayout={handleComposerLayout}
-          onSoftInputHeightChange={event => {
-            handleSoftInputHeightChange(event);
-            const nextHeight = Math.max(0, event?.nativeEvent?.softInputHeight || 0);
-            if (nextHeight > 0) {
-              scrollToLatest('softinput-height-change');
-            } else {
-              setShouldHideActionButtons(false);
-            }
-          }}
-          onSoftInputShown={() => {
-            handleSoftInputShown();
-            scrollToLatest('softinput-shown-sync', 60);
-          }}
+          onSoftInputHeightChange={handleSoftInputHeightChangeWithScroll}
+          onSoftInputShown={handleSoftInputShownWithScroll}
           onSoftInputHidden={handleSoftInputHidden}
           onInputTouchStart={handleInputTouchStart}
           onInputFocus={handleInputFocus}
@@ -2985,6 +3537,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         loading={loading}
       />
 
+      <MediaImagePreviewModal
+        visible={Boolean(previewImageUri)}
+        imageUri={previewImageUri}
+        title="Bill Photo"
+        onClose={handleClosePreviewModal}
+      />
+
       {/* Transaction Modal */}
       <Modal
         visible={transactionModalVisible}
@@ -3122,11 +3681,12 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   headerSubtitle: {
     marginTop: 2,
     fontSize: fontSize.small,
-    color: 'rgba(240, 253, 244, 0.86)',
+    color: colors.headerSubtext,
     textAlign: 'left',
   },
   headerTitleBlock: {
     flex: 1,
+    minHeight: 44,
     alignItems: 'flex-start',
     justifyContent: 'center',
     paddingHorizontal: spacing.xs,
@@ -3232,14 +3792,18 @@ const createStyles = (colors, isDark) => StyleSheet.create({
     color: '#10B981',
   },
   metricNegative: {
-    color: '#EF4444',
+    color: colors.error,
   },
   historySection: {
     marginTop: spacing.lg,
     marginBottom: 0,
   },
-  chatList: {
-    gap: spacing.sm,
+  chatList: {},
+  timelineItemGrouped: {
+    marginTop: 2,
+  },
+  timelineItemSpaced: {
+    marginTop: 12,
   },
   datePill: {
     alignSelf: 'center',
@@ -3272,13 +3836,13 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   },
   chatBubbleCredit: {
     alignSelf: 'flex-end',
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
+    backgroundColor: isDark ? '#047857' : '#059669',
+    borderColor: isDark ? '#065F46' : '#047857',
   },
   chatBubbleDebit: {
     alignSelf: 'flex-start',
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
+    backgroundColor: colors.error,
+    borderColor: colors.error,
   },
   chatHeader: {
     flexDirection: 'row',
@@ -3292,56 +3856,22 @@ const createStyles = (colors, isDark) => StyleSheet.create({
     flexShrink: 1,
     gap: 4,
   },
-  chatHeaderMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  ownerBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  ownerBadgeYou: {
-    backgroundColor: '#DBEAFE',
-  },
-  ownerBadgeOther: {
-    backgroundColor: '#ECFCCB',
-  },
-  ownerBadgeText: {
-    fontSize: 11,
-    fontWeight: fontWeight.semibold,
-  },
-  ownerBadgeTextYou: {
-    color: '#1D4ED8',
-  },
-  ownerBadgeTextOther: {
-    color: '#3F6212',
-  },
-  chatIcon: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: '#D1FAE5',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  chatIconDebit: {
-    backgroundColor: '#FEE2E2',
-  },
   chatAmount: {
     fontSize: fontSize.large,
     fontWeight: fontWeight.bold,
-    color: '#10B981',
+    color: '#FFFFFF',
     flex: 1,
     minWidth: 0,
   },
   chatAmountDebit: {
-    color: '#EF4444',
+    color: '#FFFFFF',
   },
   chatTime: {
     fontSize: fontSize.small,
     color: colors.text.secondary,
+  },
+  chatTimeSent: {
+    color: 'rgba(255, 255, 255, 0.82)',
   },
   syncedTagBadge: {
     paddingHorizontal: 6,
@@ -3377,7 +3907,7 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   backdatedCreatedOnText: {
     fontSize: 10,
     fontWeight: fontWeight.medium,
-    color: '#92400E',
+    color: 'rgba(255, 255, 255, 0.85)',
     textTransform: 'lowercase',
     textAlign: 'right',
   },
@@ -3392,14 +3922,14 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   },
   chatRemark: {
     fontSize: fontSize.medium,
-    color: colors.text.primary,
+    color: '#FFFFFF',
     width: '100%',
     flexShrink: 1,
   },
   editHistoryText: {
     marginTop: 4,
     fontSize: fontSize.small,
-    color: colors.text.secondary,
+    color: 'rgba(255, 255, 255, 0.82)',
     lineHeight: 16,
   },
   chatMeta: {
@@ -3419,23 +3949,26 @@ const createStyles = (colors, isDark) => StyleSheet.create({
     color: colors.text.primary,
     marginBottom: spacing.xs,
   },
+  chatMessageTextSent: {
+    color: '#FFFFFF',
+  },
   chatBubbleSent: {
-    backgroundColor: isDark ? hexToRgba(colors.primary, 0.26) : '#DCF8C6',
+    backgroundColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.bg : LEDGER_CHAT_BUBBLE_COLORS.sent.light.bg,
     alignSelf: 'flex-end',
     borderBottomRightRadius: 6,
   },
-  // Sent-bubble status tones read by LedgerMessageBubble: sending/sent, delivered, read.
+  // Sent-bubble status tones read by LedgerMessageBubble: unified Mera Software brand teal across all states.
   chatBubbleSentPending: {
-    backgroundColor: isDark ? hexToRgba('#94A3B8', 0.22) : '#ECEFF3',
-    borderColor: isDark ? hexToRgba('#94A3B8', 0.35) : '#D5DAE1',
+    backgroundColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.bg : LEDGER_CHAT_BUBBLE_COLORS.sent.light.bg,
+    borderColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.border : LEDGER_CHAT_BUBBLE_COLORS.sent.light.border,
   },
   chatBubbleSentDelivered: {
-    backgroundColor: isDark ? hexToRgba('#3B82F6', 0.3) : '#DCEBFF',
-    borderColor: isDark ? hexToRgba('#3B82F6', 0.45) : '#B8D4FB',
+    backgroundColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.bg : LEDGER_CHAT_BUBBLE_COLORS.sent.light.bg,
+    borderColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.border : LEDGER_CHAT_BUBBLE_COLORS.sent.light.border,
   },
   chatBubbleSentRead: {
-    backgroundColor: isDark ? hexToRgba('#22C55E', 0.28) : '#DCF8C6',
-    borderColor: isDark ? hexToRgba('#22C55E', 0.42) : '#BFE8A3',
+    backgroundColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.bg : LEDGER_CHAT_BUBBLE_COLORS.sent.light.bg,
+    borderColor: isDark ? LEDGER_CHAT_BUBBLE_COLORS.sent.dark.border : LEDGER_CHAT_BUBBLE_COLORS.sent.light.border,
   },
   chatBubbleReceived: {
     backgroundColor: isDark ? colors.surface : colors.card,
@@ -3471,6 +4004,36 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   chatBubbleSelected: {
     borderColor: colors.primary,
     backgroundColor: isDark ? hexToRgba(colors.primary, 0.34) : '#E6F0FF',
+  },
+  txnBubbleSelected: {
+    borderWidth: 2.5,
+    borderColor: colors.primary,
+  },
+  txnReceiptWrap: {
+    marginTop: spacing.xs,
+    borderRadius: 10,
+    overflow: 'hidden',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+  },
+  txnReceiptImage: {
+    width: '100%',
+    height: 132,
+    backgroundColor: colors.surfaceMuted,
+  },
+  txnReceiptMissing: {
+    marginTop: spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: colors.surfaceMuted,
+  },
+  txnReceiptMissingText: {
+    fontSize: fontSize.xs,
+    color: colors.text.secondary,
   },
   chatInputContainer: {
     flexDirection: 'row',

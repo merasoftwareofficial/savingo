@@ -435,14 +435,14 @@ const AddAccountScreen = ({navigation, route}) => {
               style={[styles.modeBtn, mode === 'tag' && [styles.modeBtnActive, {backgroundColor: accentColor}]]}
               onPress={() => handleModeSwitch('tag')}
               activeOpacity={0.8}>
-              <Icon name="pricetag-outline" size={15} color={mode === 'tag' ? colors.white : colors.text.light} />
+              <Icon name="pricetag-outline" size={15} color={mode === 'tag' ? colors.white : colors.text.secondary} />
               <Text style={[styles.modeBtnText, mode === 'tag' && styles.modeBtnTextActive]}>Tag</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.modeBtn, mode === 'manual' && [styles.modeBtnActive, {backgroundColor: accentColor}]]}
               onPress={() => handleModeSwitch('manual')}
               activeOpacity={0.8}>
-              <Icon name="create-outline" size={15} color={mode === 'manual' ? colors.white : colors.text.light} />
+              <Icon name="create-outline" size={15} color={mode === 'manual' ? colors.white : colors.text.secondary} />
               <Text style={[styles.modeBtnText, mode === 'manual' && styles.modeBtnTextActive]}>Manual</Text>
             </TouchableOpacity>
           </View>
@@ -548,7 +548,7 @@ const createStyles = colors => StyleSheet.create({
   modeToggle: {flexDirection: 'row', backgroundColor: colors.surfaceMuted, borderRadius: 14, padding: 4, gap: 4},
   modeBtn: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 20, paddingVertical: 10, borderRadius: 10},
   modeBtnActive: {elevation: 2, shadowColor: colors.shadow, shadowOffset: {width: 0, height: 2}, shadowOpacity: 0.12, shadowRadius: 4},
-  modeBtnText: {fontSize: 14, fontWeight: '600', color: colors.text.light},
+  modeBtnText: {fontSize: 14, fontWeight: '600', color: colors.text.secondary},
   modeBtnTextActive: {color: colors.white},
 
   // Create button

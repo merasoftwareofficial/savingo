@@ -13,7 +13,6 @@ const LedgerSummaryHeader = ({
 }) => {
   const {colors} = useTheme();
   const net = Number(overallBalance.netBalance) || 0;
-  const netColor = net < 0 ? colors.error : net > 0 ? colors.success : colors.text.primary;
 
   return (
     <View
@@ -41,9 +40,9 @@ const LedgerSummaryHeader = ({
             key: 'net',
             label: netOutstandingLabel,
             icon: 'swap-vertical',
-            tone: netColor,
+            tone: colors.primary,
             value: formatSignedBalance(net),
-            valueColor: netColor,
+            valueColor: colors.text.primary,
           },
         ]}
       />

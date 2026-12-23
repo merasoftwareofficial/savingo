@@ -1,5 +1,5 @@
 import {open} from 'react-native-quick-sqlite';
-import {queueBackupFromStorage} from '../utils/backupQueue';
+import {markBackupDirty} from '../utils/backupQueue';
 
 const DB_NAME = 'accountApp.db';
 let db = null;
@@ -83,7 +83,7 @@ export const saveUserData = (userData) => {
       ],
     );
     console.log('User data saved locally');
-    queueBackupFromStorage();
+    markBackupDirty();
   } catch (error) {
     console.error('Save user data error:', error);
   }
@@ -135,7 +135,7 @@ export const saveTransaction = (transaction) => {
       ],
     );
     console.log('Transaction saved');
-    queueBackupFromStorage();
+    markBackupDirty();
   } catch (error) {
     console.error('Save transaction error:', error);
   }

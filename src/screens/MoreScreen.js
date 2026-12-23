@@ -33,12 +33,12 @@ import {clearLocalData} from '../services/database';
 import {clearAllAccountsData} from '../services/accountsDatabase';
 import {clearAllLedgerData} from '../services/ledgerDatabase';
 import {
-  queueBackupFromStorage,
   resumeBackupQueue,
   suspendBackupQueue,
   waitForBackupQueueIdle,
 } from '../utils/backupQueue';
 import {syncUserProfileToCloud} from '../services/userProfileService';
+import {flushSettingsSyncForLogout} from '../services/settingsSync';
 import BottomSheet from '../components/BottomSheet';
 import Card from '../components/ui/Card';
 import ListRow from '../components/ui/ListRow';
@@ -59,6 +59,8 @@ import {withAlpha} from '../utils/color';
 import {useAppAlert} from '../context/AppAlertContext';
 import {useSessionUser} from '../context/SessionUserContext';
 import {clearStartupStateForLogout} from '../services/startupCoordinator';
+import TabSwipeSurface from '../components/TabSwipeSurface';
+import {clearStorageKeepingOnboarding} from '../services/localOnboardingStorage';
 
 const OCCUPATION_OPTIONS = [
   {label: 'Accountant', value: 'Accountant'},
@@ -617,6 +619,7 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
     if (!backupIdle) {
       console.warn('Logout continuing while backup queue is still busy.');
     }
+    await flushSettingsSyncForLogout();
     let hadLogoutWarnings = false;
     const logoutFirebaseUid =
       String(currentUser?.firebaseUid || '').trim() ||
@@ -647,7 +650,7 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
       }
 
       const cleanupResults = await Promise.allSettled([
-        AsyncStorage.clear(),
+        clearStorageKeepingOnboarding(),
         Promise.resolve(clearLocalData()),
         clearAllAccountsData(),
         clearAllLedgerData(),
@@ -783,6 +786,9 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
   );
 
   return (
+    <TabSwipeSurface enabled={!profileVisible} onSwipe={dx => {
+      if (dx > 0) navigation.navigate('Home', {screen: 'Ledger'});
+    }}>
     <View style={styles.container}>
       <Animated.View style={styles.animatedContainer}>
         <TexturedSurface
@@ -896,6 +902,7 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
         </View>
       </Modal>
     </View>
+    </TabSwipeSurface>
   );
 };
 

@@ -20,7 +20,6 @@ export const DEFAULT_TAB_FALLBACK = DEFAULT_TAB_AUTO;
 // Tab opened in Automatic mode before any tab has been used (new user).
 export const NEW_USER_TAB = DEFAULT_TAB_LEDGER;
 
-export const DEFAULT_TAB_BADGE_AUTO = 'A';
 export const DEFAULT_TAB_BADGE_FIXED = '✓';
 
 export const DEFAULT_TAB_OPTIONS = [
@@ -142,15 +141,15 @@ export const resolveStartupTab = async () => {
   return resolveTabForPreference(preference, lastUsedTab);
 };
 
-// Badge text for a tab: 'A' on the open tab in Automatic, '✓' on the fixed tab.
-export const getDefaultTabBadge = (tabName, preference, activeTab) => {
+// Only an explicitly selected default tab carries a checkmark.
+export const getDefaultTabBadge = (tabName, preference) => {
   const tab = normalizeStartupTabName(tabName);
   if (!tab) {
     return undefined;
   }
   const normalized = normalizeDefaultTab(preference);
   if (normalized === DEFAULT_TAB_AUTO) {
-    return tab === normalizeStartupTabName(activeTab) ? DEFAULT_TAB_BADGE_AUTO : undefined;
+    return undefined;
   }
   return tab === normalized ? DEFAULT_TAB_BADGE_FIXED : undefined;
 };

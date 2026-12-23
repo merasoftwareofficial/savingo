@@ -1,9 +1,9 @@
 export const getLedgerNetOutstandingLabel = netBalance => {
   if (Number(netBalance) > 0) {
-    return 'You Will Receive';
+    return 'Collect';
   }
   if (Number(netBalance) < 0) {
-    return 'You Need To Pay';
+    return 'You Pay';
   }
   return 'Settled';
 };

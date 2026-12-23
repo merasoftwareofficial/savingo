@@ -63,7 +63,7 @@ def enableSeparateBuildPerCPUArchitecture = true
 /**
  * Set this to true to Run Proguard on Release builds to minify the Java bytecode.
  */
-def enableProguardInReleaseBuilds = false
+def enableProguardInReleaseBuilds = true
 
 /**
  * The preferred build flavor of JavaScriptCore (JSC)
@@ -94,8 +94,8 @@ android {
         applicationId "com.merasoftware.savingo.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 115
-        versionName "3.0.0.15"
+        versionCode 124
+        versionName "3.1.2.4"
         manifestPlaceholders = [usesCleartextTraffic: "true"]
     }
     splits {
@@ -113,6 +113,14 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        release {
+            if (project.hasProperty('SAVINGO_UPLOAD_STORE_FILE')) {
+                storeFile file(SAVINGO_UPLOAD_STORE_FILE)
+                storePassword SAVINGO_UPLOAD_STORE_PASSWORD
+                keyAlias SAVINGO_UPLOAD_KEY_ALIAS
+                keyPassword SAVINGO_UPLOAD_KEY_PASSWORD
+            }
+        }
     }
     buildTypes {
         debug {
@@ -121,10 +129,10 @@ android {
         release {
             // Caution! In production, you need to generate your own keystore file.
             // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            signingConfig project.hasProperty('SAVINGO_UPLOAD_STORE_FILE') ? signingConfigs.release : signingConfigs.debug
             ndk {
-                // Minimize release AAB size by omitting native debug symbols.
-                debugSymbolLevel "NONE"
+                // Include native symbol tables for Play Console crash/ANR deobfuscation.
+                debugSymbolLevel "SYMBOL_TABLE"
             }
             minifyEnabled enableProguardInReleaseBuilds
             shrinkResources enableProguardInReleaseBuilds

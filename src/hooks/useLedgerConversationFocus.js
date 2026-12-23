@@ -17,10 +17,17 @@ const useLedgerConversationFocus = ({
   onScreenFocusSync,
 }) => {
   const onScreenFocusSyncRef = useRef(onScreenFocusSync);
+  const conversationIdRef = useRef(conversationId);
+  const contactRecordIdRef = useRef(contactRecordId);
 
   useEffect(() => {
     onScreenFocusSyncRef.current = onScreenFocusSync;
   }, [onScreenFocusSync]);
+
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+    contactRecordIdRef.current = contactRecordId;
+  }, [conversationId, contactRecordId]);
 
   useFocusEffect(
     useCallback(() => {
@@ -29,19 +36,24 @@ const useLedgerConversationFocus = ({
 
       if (isScreenFocusedRef) isScreenFocusedRef.current = true;
       const appStateSubscription = AppState.addEventListener('change', state => {
-        setActiveConversation({conversationId, contactRecordId, focused: true, visible: state === 'active'});
+        setActiveConversation({
+          conversationId: conversationIdRef.current,
+          contactRecordId: contactRecordIdRef.current,
+          focused: true,
+          visible: state === 'active',
+        });
         if (state === 'active') onScreenFocusSyncRef.current?.();
       });
 
       setConversationScreenFocused(true);
       setActiveConversation({
-        conversationId,
-        contactRecordId,
+        conversationId: conversationIdRef.current,
+        contactRecordId: contactRecordIdRef.current,
         focused: true,
         visible: AppState.currentState === 'active',
       });
-      if (conversationId) {
-        setCurrentOpenConversation(conversationId);
+      if (conversationIdRef.current) {
+        setCurrentOpenConversation(conversationIdRef.current);
       }
 
       const applyHide = () => {
@@ -72,7 +84,7 @@ const useLedgerConversationFocus = ({
           tabBarStyle: restoredTabBarStyle,
         });
       };
-    }, [navigation, restoredTabBarStyle, conversationId, contactRecordId, isScreenFocusedRef]),
+    }, [navigation, restoredTabBarStyle, isScreenFocusedRef]),
   );
 
   useEffect(() => {

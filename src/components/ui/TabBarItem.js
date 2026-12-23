@@ -38,16 +38,10 @@ export const TabBarIcon = ({focused, name, activeName, color}) => {
   );
 };
 
-// Label that is only visible for the active tab (keeps its space so icons never jump).
+// Keep every tab's name visible so the destinations are easy to identify.
 export const TabBarLabel = ({focused, label, color}) => {
-  const progress = useFocusProgress(focused);
-  return (
-    <Animated.View style={{opacity: progress}}>
-      <Text style={[styles.label, {color}]} numberOfLines={1}>
-        {label}
-      </Text>
-    </Animated.View>
-  );
+  const {colors} = useTheme();
+  return <Text style={[styles.label, {color: focused ? color : colors.text.secondary}]} numberOfLines={1}>{label}</Text>;
 };
 
 const styles = StyleSheet.create({

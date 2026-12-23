@@ -14,7 +14,11 @@ export const deliveryFetch = async (url, options = {}, timeoutMs = 15000) => {
     try {
       body = raw ? JSON.parse(raw) : {};
     } catch {
-      body = {message: raw};
+      const contentType = response.headers?.get?.('content-type') || '';
+      const isHtml =
+        /text\/html/i.test(contentType) || /^\s*(?:<!doctype|<html|<head|<body|<pre|<[a-z])/i.test(raw);
+      // Never surface raw HTML error pages (e.g. 404/502) in user-facing error toasts.
+      body = isHtml ? {} : {message: raw.trim().slice(0, 200)};
     }
     return {response, body};
   } finally {

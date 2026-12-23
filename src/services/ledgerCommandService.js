@@ -14,7 +14,7 @@ import {LEDGER_ACTION_TYPES} from './ledgerDomain/ledgerDomainContract';
 
 const normalizeNumber = value => Number(value) || 0;
 
-const buildBalanceSnapshot = (recordId, transactions = null) => {
+export const buildBalanceSnapshot = (recordId, transactions = null) => {
   const txns = Array.isArray(transactions)
     ? transactions
     : getTransactionsByContact(recordId);
@@ -89,6 +89,7 @@ export const commitLedgerEntryCommand = async ({
   entryType,
   amountValue,
   noteValue = '',
+  imageUri = '',
   transactionDate = null,
   resolvedGetMode = 'withdraw',
   contactName = 'Contact',
@@ -105,7 +106,7 @@ export const commitLedgerEntryCommand = async ({
   const previousBase = selectLedgerContactBase(resolvedRecordId);
   const priorTransactions = Array.isArray(previousBase?.transactions)
     ? previousBase.transactions
-    : [];
+    : getTransactionsByContact(resolvedRecordId) || [];
 
   const createdTxn = createLedgerTransaction(
     resolvedRecordId,
@@ -115,6 +116,7 @@ export const commitLedgerEntryCommand = async ({
     {
       sourceUserId: sourceUserId || '',
       transactionDate,
+      imageUri: String(imageUri || '').trim(),
     },
   );
   const localTxnId = createdTxn?.insertId;
@@ -186,6 +188,7 @@ export const commitLedgerEntryCommand = async ({
       type: entryType,
       amount: amountValue,
       note: noteValue,
+      imageUri: localTxn?.image_uri || imageUri || '',
       editHistory: parseLedgerEditHistory(localTxn),
       timestamp: localTxn?.transaction_date || Date.now(),
       createdAt: localTxn?.created_at || Date.now(),

@@ -375,9 +375,9 @@ const createStyles = colors => StyleSheet.create({
     minWidth: 80,
   },
   rangeBlockLabel: {
-    fontSize: 9,
+    fontSize: 10,
     fontWeight: fontWeight.bold,
-    color: colors.text.light,
+    color: colors.text.secondary,
     letterSpacing: 0.8,
     textTransform: 'uppercase',
   },
@@ -421,9 +421,9 @@ const createStyles = colors => StyleSheet.create({
     paddingVertical: 2,
   },
   weekText: {
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: fontWeight.semibold,
-    color: colors.text.light,
+    color: colors.text.secondary,
   },
 
   // Calendar grid

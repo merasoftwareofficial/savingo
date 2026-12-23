@@ -164,7 +164,10 @@ const LoginScreen = ({ navigation }) => {
         // Auto-set backup email from Google Sign-In (cannot be changed)
         if (normalizedUser?.email) {
           await AsyncStorage.setItem('backup.accountEmail', normalizedUser.email);
-          await AsyncStorage.setItem('backup.enabled', 'true');
+          // Default ON for a first login only; keep the user's own choice on re-login.
+          if ((await AsyncStorage.getItem('backup.enabled')) === null) {
+            await AsyncStorage.setItem('backup.enabled', 'true');
+          }
         }
 
         const startupFlags = await resolveStartupSessionFlagsForUser({

@@ -86,9 +86,9 @@ test('invalid stored values are safe', async () => {
   assert.equal(pref.getDefaultTabLabel('Ledger'), 'Ledger Talk');
 });
 
-test('badge: A on the open tab in Auto, check on the fixed tab only', () => {
+test('badge: no badge in Auto, check on the fixed tab only', () => {
   const {pref} = load();
-  assert.equal(pref.getDefaultTabBadge('Accounts', 'Auto', 'Accounts'), 'A');
+  assert.equal(pref.getDefaultTabBadge('Accounts', 'Auto', 'Accounts'), undefined);
   assert.equal(pref.getDefaultTabBadge('Dashboard', 'Auto', 'Accounts'), undefined);
   assert.equal(pref.getDefaultTabBadge('Ledger', 'Ledger', 'Accounts'), '✓');
   assert.equal(pref.getDefaultTabBadge('Accounts', 'Ledger', 'Accounts'), undefined);

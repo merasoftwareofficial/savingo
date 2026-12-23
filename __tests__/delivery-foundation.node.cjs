@@ -269,6 +269,7 @@ function messagingFixture(post, {tokenSubject = 'A', nativeOwner = 'A'} = {}) {
     './ledgerDatabase': {}, './chatNotificationV2Service': {}, './chatSystem': {},
     './phoneClaimNotificationService': {}, './phoneClaimNavigationService': {},
     './ledgerChatIdentityService': {}, './ledgerContactBootstrapService': {},
+    './ledgerContactStore': {},
     './deliveryTransport': {deliveryFetch: (...args) => post(fixture, ...args), deliveryRetryDelay: () => 10000},
   });
   return {...fixture, service};

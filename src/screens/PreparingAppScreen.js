@@ -9,6 +9,7 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {ensureDriveScopes} from '../services/driveService';
 import {findLatestBackupFile, restoreFromBackup} from '../services/backupService';
+import {applyRemoteSettingsForLogin} from '../services/settingsSync';
 import {
   readCachedSessionUser,
   refreshCanonicalSessionUser,
@@ -86,6 +87,8 @@ const PreparingAppScreen = ({navigation, route}) => {
         }
 
         await ensureDriveScopes();
+        // Saved settings come back before the restore choice (Restore or Skip).
+        await applyRemoteSettingsForLogin();
         const resolvedUid =
           String(effectiveUser?.firebaseUid || '').trim() ||
           firebaseUid ||

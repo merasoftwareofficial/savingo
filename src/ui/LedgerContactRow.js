@@ -57,8 +57,8 @@ const LedgerContactRow = ({
 
   return (
     <TapEffect
-      onPress={onPress}
-      onLongPress={onLongPress}
+      onPress={() => onPress?.(item)}
+      onLongPress={() => onLongPress?.(item)}
       style={[
         styles.contactItem,
         isFirst && styles.firstContactItem,
@@ -116,10 +116,10 @@ const LedgerContactRow = ({
           {lastActivity ? (
             lastActivity.kind === 'chat' ? (
               <Text style={styles.lastActivityText} numberOfLines={1}>
-                {chatIndicator ? (
+                {chatIndicator?.icon ? (
                   <Icon name={chatIndicator.icon} size={14} color={chatIndicator.color} />
                 ) : null}
-                {chatIndicator ? ' ' : ''}
+                {chatIndicator?.icon ? ' ' : ''}
                 {lastActivity.text}
                 {relativeTime ? (
                   <Text style={styles.lastActivityTime}>{` · ${relativeTime}`}</Text>

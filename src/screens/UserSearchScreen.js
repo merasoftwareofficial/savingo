@@ -10,7 +10,7 @@ import {
   SafeAreaView,
   Image,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import {saveLedgerContacts} from '../services/ledgerContactStore';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {colors, fontSize} from '../utils/theme';
 import {searchUsers} from '../services/userProfileService';
@@ -85,27 +85,18 @@ const UserSearchScreen = ({navigation}) => {
     };
 
     try {
-      const stored = await AsyncStorage.getItem('ledgerContacts');
-      const parsed = stored ? JSON.parse(stored) : [];
-      const existing = Array.isArray(parsed) ? parsed : [];
-      const exists = existing.some(item =>
-        item.recordID === contact.recordID ||
-        (item.userId && item.userId === contact.userId)
-      );
-      if (!exists) {
-        existing.push({
-          recordID: contact.recordID,
-          displayName: contact.displayName,
-          givenName: contact.givenName,
-          familyName: contact.familyName,
-          phoneNumbers: contact.phoneNumbers,
-          isAppUser: 1,
-          userId: contact.userId,
-          username: contact.username,
-          appInstallState: contact.appInstallState,
-        });
-        await AsyncStorage.setItem('ledgerContacts', JSON.stringify(existing));
-      }
+      // Adds the contact if missing; an existing one keeps its stored fields.
+      await saveLedgerContacts([{
+        recordID: contact.recordID,
+        displayName: contact.displayName,
+        givenName: contact.givenName,
+        familyName: contact.familyName,
+        phoneNumbers: contact.phoneNumbers,
+        isAppUser: 1,
+        userId: contact.userId,
+        username: contact.username,
+        appInstallState: contact.appInstallState,
+      }], {keepExisting: true});
     } catch (error) {
       console.error('Failed to save ledger contact:', error);
     } finally {

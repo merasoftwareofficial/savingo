@@ -25,6 +25,7 @@ import {
   suspendBackupQueue,
   waitForBackupQueueIdle,
 } from '../utils/backupQueue';
+import {flushSettingsSyncForLogout} from '../services/settingsSync';
 
 const HomeScreen = ({ route, navigation }) => {
   const {colors} = useTheme();
@@ -106,6 +107,7 @@ const HomeScreen = ({ route, navigation }) => {
     if (!backupIdle) {
       console.warn('Logout continuing while backup queue is still busy.');
     }
+    await flushSettingsSyncForLogout();
     let hadLogoutWarnings = false;
     try {
       try {

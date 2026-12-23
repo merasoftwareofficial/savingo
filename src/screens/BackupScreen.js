@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {GoogleSignin} from '@react-native-google-signin/google-signin';
+import Icon from 'react-native-vector-icons/Ionicons';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import ToggleSwitch from '../components/ui/ToggleSwitch';
 import PageHeader from '../components/ui/PageHeader';
@@ -19,18 +20,32 @@ import {
   ensureDriveScopes,
 } from '../services/driveService';
 import {
+  BACKUP_INCLUDE_RECEIPTS_KEY,
+  BACKUP_INCLUDE_VOICE_KEY,
   BACKUP_VERSION_OPTIONS,
   DEFAULT_BACKUP_VERSION_COUNT,
   getRecentBackupsForCurrentUser,
   getBackupVersionCount,
+  getRestoreImpact,
+  readMediaBackupPreferences,
   restoreBackupByIdFlow,
   runManualBackupNow,
   setBackupVersionCount,
 } from '../services/backupService';
+import {formatRestoreWarning} from '../services/backupFiles';
 import RNRestart from 'react-native-restart';
 import {
+  BACKUP_FREQUENCY_OPTIONS,
+  BACKUP_TIMES_PER_PERIOD_OPTIONS,
+  DEFAULT_BACKUP_FREQUENCY,
+  DEFAULT_BACKUP_TIMES_PER_PERIOD,
+  getAutoBackupSchedule,
+  getBackupIntervalMs,
+  getNextAutoBackupAt,
   isAutoBackupEnabled,
   setAutoBackupEnabled,
+  setAutoBackupFrequency,
+  setAutoBackupTimesPerPeriod,
 } from '../utils/backupQueue';
 import {listAppDataFiles} from '../services/driveService';
 import {useToast} from '../hooks/useToast';
@@ -39,6 +54,20 @@ import BackupProgressModal from '../components/BackupProgressModal';
 import {useTheme} from '../context/ThemeContext';
 import {useAppAlert} from '../context/AppAlertContext';
 import BackupRestoreSelect from '../ui/BackupRestoreSelect';
+
+const FREQUENCY_LABELS = {daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly'};
+const FREQUENCY_PERIOD_LABELS = {daily: 'day', weekly: 'week', monthly: 'month'};
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+const formatBackupInterval = (frequency, timesPerPeriod) => {
+  const intervalMs = getBackupIntervalMs(frequency, timesPerPeriod);
+  if (intervalMs < DAY_MS) {
+    return `Every ${Math.round(intervalMs / HOUR_MS)} hours`;
+  }
+  const days = Math.round((intervalMs / DAY_MS) * 10) / 10;
+  return `Every ${days} days`;
+};
 
 const BackupScreen = ({navigation}) => {
   const {showToast} = useToast();
@@ -67,6 +96,7 @@ const BackupScreen = ({navigation}) => {
   const [backupEnabled, setBackupEnabled] = useState(true);
   const [lastBackupAt, setLastBackupAt] = useState('');
   const [includeReceipts, setIncludeReceipts] = useState(true);
+  const [includeVoiceNotes, setIncludeVoiceNotes] = useState(true);
   const [busy, setBusy] = useState(false);
   const [progressVisible, setProgressVisible] = useState(false);
   const [progressTitle, setProgressTitle] = useState('Backup in progress');
@@ -77,6 +107,13 @@ const BackupScreen = ({navigation}) => {
     DEFAULT_BACKUP_VERSION_COUNT,
   );
   const [backupVersionSaved, setBackupVersionSaved] = useState(false);
+  const [backupFrequency, setBackupFrequencyState] = useState(
+    DEFAULT_BACKUP_FREQUENCY,
+  );
+  const [backupTimesPerPeriod, setBackupTimesPerPeriodState] = useState(
+    DEFAULT_BACKUP_TIMES_PER_PERIOD,
+  );
+  const [nextBackupAt, setNextBackupAt] = useState(0);
   const [recentBackups, setRecentBackups] = useState([]);
   const [backupLockMessage, setBackupLockMessage] = useState(
     'Complete profile setup to use backup and restore'
@@ -90,13 +127,19 @@ const BackupScreen = ({navigation}) => {
     const storedEmail = await AsyncStorage.getItem('backup.accountEmail');
     const enabled = await isAutoBackupEnabled();
     const last = await AsyncStorage.getItem('backup.lastSuccessAt');
-    const include = await AsyncStorage.getItem('backup.includeReceipts');
+    const mediaPrefs = await readMediaBackupPreferences();
     const versionCount = await getBackupVersionCount();
+    const schedule = await getAutoBackupSchedule();
+    const nextAt = await getNextAutoBackupAt();
     const gate = await getBackupProfileGateState();
     setAccountEmail(storedEmail || '');
     setBackupEnabled(enabled);
-    setIncludeReceipts(include !== 'false');
+    setIncludeReceipts(mediaPrefs.includeReceipts);
+    setIncludeVoiceNotes(mediaPrefs.includeVoiceNotes);
     setBackupVersionCountState(versionCount);
+    setBackupFrequencyState(schedule.frequency);
+    setBackupTimesPerPeriodState(schedule.timesPerPeriod);
+    setNextBackupAt(nextAt);
     setBackupLocked(!gate.ready);
     setBackupLockMessage(gate.message || 'Complete profile setup to use backup and restore');
     if (last) {
@@ -186,23 +229,88 @@ const BackupScreen = ({navigation}) => {
     }
   };
 
-  const handleToggleReceipts = async value => {
+  const updateMediaSetting = async ({
+    key,
+    value,
+    setter,
+    previous,
+    enabledMessage,
+    disabledMessage,
+    errorMessage,
+  }) => {
     if (backupLocked) {
       return;
     }
-    const previous = includeReceipts;
-    setIncludeReceipts(value);
+    setter(value);
     try {
-      await AsyncStorage.setItem('backup.includeReceipts', value ? 'true' : 'false');
-      const saved = await AsyncStorage.getItem('backup.includeReceipts');
+      await AsyncStorage.setItem(key, value ? 'true' : 'false');
+      const saved = await AsyncStorage.getItem(key);
       if ((saved !== 'false') !== value) {
-        throw new Error('receipt_photos_setting_mismatch');
+        throw new Error('media_backup_setting_mismatch');
       }
-      showToast(value ? 'Receipt photos enabled' : 'Receipt photos disabled', 'success');
+      showToast(value ? enabledMessage : disabledMessage, 'success');
     } catch (error) {
-      console.error('Failed to update receipt photos setting:', error);
-      setIncludeReceipts(previous);
-      showToast('Unable to save receipt photos setting', 'error');
+      console.error('Failed to update media backup setting:', error);
+      setter(previous);
+      showToast(errorMessage, 'error');
+    }
+  };
+
+  const handleToggleReceipts = value =>
+    updateMediaSetting({
+      key: BACKUP_INCLUDE_RECEIPTS_KEY,
+      value,
+      setter: setIncludeReceipts,
+      previous: includeReceipts,
+      enabledMessage: 'Photos & receipts backup enabled',
+      disabledMessage: 'Photos & receipts backup disabled',
+      errorMessage: 'Unable to save photos & receipts setting',
+    });
+
+  const handleToggleVoiceNotes = value =>
+    updateMediaSetting({
+      key: BACKUP_INCLUDE_VOICE_KEY,
+      value,
+      setter: setIncludeVoiceNotes,
+      previous: includeVoiceNotes,
+      enabledMessage: 'Voice notes backup enabled',
+      disabledMessage: 'Voice notes backup disabled',
+      errorMessage: 'Unable to save voice notes setting',
+    });
+
+  const handleBackupFrequencyChange = async value => {
+    if (backupLocked || busy || value === backupFrequency) {
+      return;
+    }
+    const previous = backupFrequency;
+    setBackupFrequencyState(value);
+    try {
+      const saved = await setAutoBackupFrequency(value);
+      setBackupFrequencyState(saved);
+      setNextBackupAt(await getNextAutoBackupAt());
+      showToast('Backup frequency updated', 'success');
+    } catch (error) {
+      console.error('Failed to update backup frequency:', error);
+      setBackupFrequencyState(previous);
+      showToast('Unable to update backup frequency', 'error');
+    }
+  };
+
+  const handleBackupTimesChange = async value => {
+    if (backupLocked || busy || value === backupTimesPerPeriod) {
+      return;
+    }
+    const previous = backupTimesPerPeriod;
+    setBackupTimesPerPeriodState(value);
+    try {
+      const saved = await setAutoBackupTimesPerPeriod(value);
+      setBackupTimesPerPeriodState(saved);
+      setNextBackupAt(await getNextAutoBackupAt());
+      showToast('Backup frequency updated', 'success');
+    } catch (error) {
+      console.error('Failed to update backup times per period:', error);
+      setBackupTimesPerPeriodState(previous);
+      showToast('Unable to update backup frequency', 'error');
     }
   };
 
@@ -306,6 +414,7 @@ const BackupScreen = ({navigation}) => {
       await runManualBackupNow({
         accountEmail,
         includeReceipts,
+        includeVoiceNotes,
       });
       await loadSettings();
       await loadRecentBackups();
@@ -372,9 +481,15 @@ const BackupScreen = ({navigation}) => {
     if (backupLocked || !backup?.id) {
       return;
     }
+    let warning = formatRestoreWarning(null);
+    try {
+      warning = formatRestoreWarning(await getRestoreImpact(backup));
+    } catch (error) {
+      console.warn('Restore impact check failed:', error);
+    }
     themedAlert(
       'Restore Backup',
-      'This will replace your current local data.',
+      warning,
       [
         {text: 'Cancel', style: 'cancel'},
         {
@@ -403,7 +518,8 @@ const BackupScreen = ({navigation}) => {
   };
 
   const formatBackupLabel = (backup, index) => {
-    return index === 0 ? 'Latest Backup' : index === 1 ? '2nd Latest Backup' : '3rd Latest Backup';
+    const ordinal = ['2nd', '3rd'][index - 1] || `${index + 1}th`;
+    return index === 0 ? 'Latest Backup' : `${ordinal} Latest Backup`;
   };
 
   const formatBackupMeta = backup => {
@@ -423,12 +539,39 @@ const BackupScreen = ({navigation}) => {
     value: option,
   }));
 
+  const backupFrequencyOptions = BACKUP_FREQUENCY_OPTIONS.map(option => ({
+    id: option,
+    title: FREQUENCY_LABELS[option],
+    value: option,
+  }));
+
+  const frequencyPeriodLabel = FREQUENCY_PERIOD_LABELS[backupFrequency];
+  const backupTimesOptions = BACKUP_TIMES_PER_PERIOD_OPTIONS.map(option => ({
+    id: String(option),
+    title: `${option} ${option === 1 ? 'time' : 'times'} a ${frequencyPeriodLabel}`,
+    subtitle: formatBackupInterval(backupFrequency, option),
+    value: option,
+  }));
+
+  const nextBackupLabel =
+    nextBackupAt > Date.now()
+      ? `Next backup after ${new Date(nextBackupAt).toLocaleString()}`
+      : 'Next backup when you open the app';
+
   const backupRestoreOptions = recentBackups.map((backup, index) => ({
     id: backup.id || backup.name || String(index),
     title: formatBackupLabel(backup, index),
     subtitle: formatBackupMeta(backup),
     backup,
   }));
+
+  const latestDriveBackup = recentBackups[0] || null;
+  const latestSizeKb = Number(latestDriveBackup?.size || 0) > 0
+    ? `${Math.max(1, Math.round(Number(latestDriveBackup.size) / 1024))} KB`
+    : '';
+  const lastBackupDisplay = lastBackupAt
+    ? (latestSizeKb ? `${lastBackupAt} • ${latestSizeKb}` : lastBackupAt)
+    : (latestDriveBackup ? formatBackupMeta(latestDriveBackup) : 'No backups yet');
 
   return (
     <View style={styles.container}>
@@ -439,91 +582,153 @@ const BackupScreen = ({navigation}) => {
         contentContainerStyle={styles.contentContainer}
         pointerEvents={backupLocked ? 'none' : 'auto'}>
         <View style={[styles.section, backupLocked && styles.sectionInactive]}>
-          <Text style={styles.sectionTitle}>Backup Account</Text>
-          <View style={styles.emailDisplay}>
-            <Text style={styles.emailText}>{accountEmail || 'Not selected'}</Text>
+          <View style={styles.heroRow}>
+            <View style={styles.heroIconWrap}>
+              <Icon
+                name={latestDriveBackup || lastBackupAt ? 'cloud-done-outline' : 'cloud-outline'}
+                size={24}
+                color={colors.primary}
+              />
+            </View>
+            <View style={styles.heroMeta}>
+              <Text style={styles.heroTitle}>Last Backup</Text>
+              <Text style={styles.heroTime}>{lastBackupDisplay}</Text>
+              <Text style={styles.heroAccount} numberOfLines={1}>
+                Google Drive: {accountEmail || 'Not selected'}
+              </Text>
+            </View>
           </View>
-          <Text style={styles.subText}>
-            Using your sign-in email for backup
-          </Text>
+          <TouchableOpacity
+            style={styles.heroButton}
+            onPress={handleBackupNow}
+            disabled={busy || backupLocked}>
+            {busy ? (
+              <ActivityIndicator color={colors.onPrimary} />
+            ) : (
+              <Text style={styles.primaryText}>Back Up Now</Text>
+            )}
+          </TouchableOpacity>
         </View>
 
         <View style={[styles.section, backupLocked && styles.sectionInactive]}>
-          <View style={styles.row}>
-            <Text style={styles.sectionTitle}>Auto Backup</Text>
+          <View style={styles.settingRowTop}>
+            <View style={styles.settingTextCol}>
+              <Text style={styles.sectionTitle}>Auto Backup</Text>
+              <Text style={styles.subText}>
+                {backupEnabled
+                  ? `Backs up when data changes. ${nextBackupLabel}.`
+                  : 'Auto backup is off. Use Back Up Now anytime.'}
+              </Text>
+            </View>
             <ToggleSwitch
               value={backupEnabled}
               onValueChange={handleToggleBackup}
               disabled={backupLocked}
             />
           </View>
-          <Text style={styles.subText}>Backups happen automatically on data changes.</Text>
+          {backupEnabled ? (
+            <View style={styles.autoScheduleGrid}>
+              <View style={styles.selectWrap}>
+                <BackupRestoreSelect
+                  label="Frequency"
+                  selectedId={backupFrequency}
+                  valueLabel={FREQUENCY_LABELS[backupFrequency]}
+                  options={backupFrequencyOptions}
+                  disabled={busy || backupLocked}
+                  onSelect={option => handleBackupFrequencyChange(option.value)}
+                />
+              </View>
+              <View style={styles.selectWrap}>
+                <BackupRestoreSelect
+                  label={`Times per ${frequencyPeriodLabel}`}
+                  selectedId={String(backupTimesPerPeriod)}
+                  valueLabel={`${backupTimesPerPeriod} ${
+                    backupTimesPerPeriod === 1 ? 'time' : 'times'
+                  }`}
+                  options={backupTimesOptions}
+                  disabled={busy || backupLocked}
+                  onSelect={option => handleBackupTimesChange(option.value)}
+                />
+              </View>
+            </View>
+          ) : null}
+
           <View style={styles.settingDivider} />
-          <View style={styles.row}>
-            <Text style={styles.sectionTitle}>Receipt Photos</Text>
+
+          <View style={styles.settingRow}>
+            <View style={styles.settingTextCol}>
+              <Text style={styles.sectionTitle}>Include Voice Notes</Text>
+              <Text style={styles.subText}>Include chat voice recordings in backup.</Text>
+            </View>
+            <ToggleSwitch
+              value={includeVoiceNotes}
+              onValueChange={handleToggleVoiceNotes}
+              disabled={backupLocked}
+            />
+          </View>
+
+          <View style={styles.settingDivider} />
+
+          <View style={styles.settingRow}>
+            <View style={styles.settingTextCol}>
+              <Text style={styles.sectionTitle}>Include Photos & Receipts</Text>
+              <Text style={styles.subText}>Include bill receipts and chat photos in backup.</Text>
+            </View>
             <ToggleSwitch
               value={includeReceipts}
               onValueChange={handleToggleReceipts}
               disabled={backupLocked}
             />
           </View>
-          <Text style={styles.subText}>Include receipt photos in backup.</Text>
-        </View>
 
-        <View style={[styles.section, backupLocked && styles.sectionInactive]}>
-          <View style={styles.row}>
-            <View style={styles.selectWrap}>
-              <BackupRestoreSelect
-                label="Number of Backups"
-                selectedId={String(backupVersionCount)}
-                valueLabel={`${backupVersionCount} ${
-                  backupVersionCount === 1 ? 'backup' : 'backups'
-                }`}
-                helperText="More backups give you more restore points but may use more Google Drive storage."
-                options={backupCountOptions}
-                disabled={busy || backupLocked}
-                onSelect={option => handleBackupVersionChange(option.value)}
-              />
-            </View>
+          <View style={styles.settingDivider} />
+
+          <View style={styles.copiesWrap}>
+            <BackupRestoreSelect
+              label="Backup Copies to Keep"
+              selectedId={String(backupVersionCount)}
+              valueLabel={`${backupVersionCount} ${
+                backupVersionCount === 1 ? 'backup copy' : 'backup copies'
+              }`}
+              helperText="Choose how many backup copies to keep on Google Drive."
+              options={backupCountOptions}
+              disabled={busy || backupLocked}
+              onSelect={option => handleBackupVersionChange(option.value)}
+            />
             {backupVersionSaved ? (
               <Text style={styles.savedText}>Saved</Text>
             ) : null}
           </View>
         </View>
 
-        <View style={[styles.section, backupLocked && styles.sectionInactive]}>
+        <View style={[styles.section, styles.actions, backupLocked && styles.sectionInactive]}>
           <BackupRestoreSelect
-            label="Restore Backup"
-            placeholder="Choose backup to restore"
-            helperText="Choose a backup version to restore your app data."
+            label="Recent Backups"
             options={backupRestoreOptions}
             disabled={busy || backupLocked}
             onSelect={option => handleRestoreBackup(option.backup)}
-          />
-          {recentBackups.length === 0 ? (
-            <Text style={styles.subText}>No backups found.</Text>
-          ) : null}
-          {/* <TouchableOpacity style={styles.debugButton} onPress={handleDebugInfo} disabled={busy}>
-            <Text style={styles.debugText}>Show Debug Info</Text>
-          </TouchableOpacity> */}
-        </View>
-
-        <View style={[styles.section, backupLocked && styles.sectionInactive]}>
-          <Text style={styles.sectionTitle}>Last Backup</Text>
-          <Text style={styles.subText}>{lastBackupAt || 'No backups yet'}</Text>
-        </View>
-
-        <View style={[styles.section, styles.actions, backupLocked && styles.sectionInactive]}>
-          <TouchableOpacity
-            style={styles.primaryButton}
-            onPress={handleBackupNow}
-            disabled={busy || backupLocked}>
-            {busy ? (
-              <ActivityIndicator color={colors.onPrimary} />
-            ) : (
-              <Text style={styles.primaryText}>Back up now</Text>
+            renderTrigger={({onPress, disabled: triggerDisabled}) => (
+              <TouchableOpacity
+                activeOpacity={0.85}
+                style={[styles.recentBackupsBtn, triggerDisabled && styles.sectionInactive]}
+                onPress={onPress}
+                disabled={triggerDisabled}>
+                <View style={styles.recentBackupsLeft}>
+                  <View style={styles.recentBackupsTextCol}>
+                    <Text style={styles.recentBackupsTitle}>
+                      Check Recent Backups{recentBackups.length > 0 ? ` (${recentBackups.length})` : ''}
+                    </Text>
+                    <Text style={styles.recentBackupsSub}>
+                      {recentBackups.length > 0
+                        ? 'View and restore from your saved Google Drive backups'
+                        : 'No backups found on Google Drive'}
+                    </Text>
+                  </View>
+                </View>
+                <Icon name="chevron-forward" size={18} color={colors.text.secondary} />
+              </TouchableOpacity>
             )}
-          </TouchableOpacity>
+          />
         </View>
       </ScrollView>
       {backupLocked ? (
@@ -589,8 +794,96 @@ const createStyles = colors => StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
-  sectionTitle: {
+  heroRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  heroIconWrap: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.surfaceMuted || colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: spacing.md,
+  },
+  heroMeta: {
+    flex: 1,
+  },
+  heroTitle: {
+    fontSize: fontSize.regular,
+    fontWeight: fontWeight.semibold,
+    color: colors.text.primary,
+  },
+  heroTime: {
+    marginTop: 2,
     fontSize: fontSize.small,
+    color: colors.text.secondary,
+    fontWeight: fontWeight.medium,
+  },
+  heroAccount: {
+    marginTop: 2,
+    fontSize: fontSize.small,
+    color: colors.text.secondary,
+  },
+  heroButton: {
+    marginTop: spacing.md,
+    backgroundColor: colors.primary,
+    paddingVertical: 13,
+    borderRadius: 999,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.primary,
+  },
+  settingRowTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  settingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  settingTextCol: {
+    flex: 1,
+    marginRight: spacing.md,
+  },
+  autoScheduleGrid: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    marginTop: spacing.sm,
+  },
+  copiesWrap: {
+    position: 'relative',
+  },
+  recentBackupsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 2,
+  },
+  recentBackupsLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: spacing.sm,
+  },
+  recentBackupsTextCol: {
+    flex: 1,
+  },
+  recentBackupsTitle: {
+    fontSize: fontSize.regular,
+    fontWeight: fontWeight.semibold,
+    color: colors.text.primary,
+  },
+  recentBackupsSub: {
+    marginTop: 2,
+    fontSize: fontSize.small,
+    color: colors.text.secondary,
+  },
+  sectionTitle: {
+    fontSize: fontSize.regular,
     fontWeight: fontWeight.semibold,
     color: colors.text.primary,
   },

@@ -7,6 +7,7 @@ import {
   TouchableOpacity,
   Pressable,
   SectionList,
+  RefreshControl,
   TextInput,
   ActivityIndicator,
   PermissionsAndroid,
@@ -15,6 +16,7 @@ import {
   Linking,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Contacts from 'react-native-contacts';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
@@ -42,6 +44,17 @@ Download: https://play.google.com/store/apps/details?id=com.jasmeet.accountapp`;
 const requestIdle = typeof requestIdleCallback === 'function'
   ? requestIdleCallback
   : (cb) => setTimeout(() => cb({timeRemaining: () => 0, didTimeout: true}), 0);
+
+const cancelIdle = id => {
+  if (id == null) {
+    return;
+  }
+  if (typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(id);
+  } else {
+    clearTimeout(id);
+  }
+};
 
 const INITIAL_RENDER_COUNT = 8;
 const WINDOW_SIZE = 5;
@@ -134,6 +147,7 @@ const ContactRow = React.memo(function ContactRow({
 });
 
 const LedgerAddContactScreen = ({navigation, route}) => {
+  const insets = useSafeAreaInsets();
   const {colors} = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const {showAlert} = useAppAlert();
@@ -166,14 +180,16 @@ const LedgerAddContactScreen = ({navigation, route}) => {
   const [defaultDialCode, setDefaultDialCode] = useState('');
   const [selfUserId, setSelfUserId] = useState('');
   const [selfPhoneKeys, setSelfPhoneKeys] = useState([]);
-  const [listReady, setListReady] = useState(false);
+  const [hasLoadedInitialContacts, setHasLoadedInitialContacts] = useState(false);
   const [optimisticActionId, setOptimisticActionId] = useState(null);
   const [isNavigatingBack, setIsNavigatingBack] = useState(false);
-  const [isOpening, setIsOpening] = useState(true);
   const contactsFetchInFlight = useRef(false);
   const appUsersFetchInFlight = useRef(false);
   const hasFreshCache = useRef(false);
   const isScreenActive = useRef(true);
+  const contactOptionsCountRef = useRef(0);
+  contactOptionsCountRef.current = contactOptions.length;
+  const hasCheckedDeviceCacheRef = useRef(false);
 
   useEffect(() => {
     if (searchDebounceRef.current) {
@@ -191,9 +207,10 @@ const LedgerAddContactScreen = ({navigation, route}) => {
 
   useEffect(() => {
     let cancelled = false;
-    const task = requestIdle(() => {
+    const taskId = requestIdle(() => {
       const loadCachedDeviceContacts = async () => {
         const start = Date.now();
+        let foundCached = false;
         try {
           const cached = await AsyncStorage.getItem(DEVICE_CONTACTS_CACHE_KEY);
           logPerf('AsyncStorage read', start);
@@ -205,13 +222,20 @@ const LedgerAddContactScreen = ({navigation, route}) => {
             const parsed = JSON.parse(cached);
             logPerf('JSON parse', parseStart);
             if (Array.isArray(parsed) && parsed.length > 0) {
+              foundCached = true;
               if (isScreenActive.current) {
                 setContactOptions(parsed);
+                setHasLoadedInitialContacts(true);
               }
             }
           }
         } catch (error) {
           console.error('Failed to load cached device contacts:', error);
+        } finally {
+          hasCheckedDeviceCacheRef.current = true;
+          if (!cancelled && isScreenActive.current && !foundCached) {
+            loadDeviceContactsRef.current?.();
+          }
         }
       };
       loadCachedDeviceContacts();
@@ -219,49 +243,9 @@ const LedgerAddContactScreen = ({navigation, route}) => {
 
     return () => {
       cancelled = true;
-      if (task && typeof task.cancel === 'function') {
-        task.cancel();
-      }
+      cancelIdle(taskId);
     };
   }, []);
-
-  useEffect(() => {
-    const onFocus = navigation.addListener('focus', () => {
-      isScreenActive.current = true;
-      setListReady(false);
-      requestIdle(() => {
-        if (!isScreenActive.current) {
-          return;
-        }
-        setListReady(true);
-        setIsOpening(false);
-        if (contactOptions.length === 0) {
-          loadDeviceContacts();
-        }
-      });
-    });
-    const onBlur = navigation.addListener('blur', () => {
-      isScreenActive.current = false;
-      setListReady(false);
-    });
-    return () => {
-      onFocus();
-      onBlur();
-    };
-  }, [navigation, contactOptions.length, loadDeviceContacts]);
-
-  useEffect(() => {
-    if (!listReady || contactOptions.length === 0) {
-      return;
-    }
-    const runLookup = async () => {
-      const usedCache = await loadAppUsersCache();
-      if (!usedCache) {
-        fetchAppUsers();
-      }
-    };
-    runLookup();
-  }, [listReady, contactOptions, loadAppUsersCache, fetchAppUsers]);
 
   useEffect(() => {
     const loadUserDialCode = async () => {
@@ -453,8 +437,14 @@ const LedgerAddContactScreen = ({navigation, route}) => {
     } finally {
       logPerf('total loadDeviceContacts', start);
       contactsFetchInFlight.current = false;
+      if (isScreenActive.current) {
+        setHasLoadedInitialContacts(true);
+      }
     }
-  }, [requestContactsPermission, getContactNameFromDevice]);
+  }, [requestContactsPermission, themedAlert]);
+
+  const loadDeviceContactsRef = useRef(loadDeviceContacts);
+  loadDeviceContactsRef.current = loadDeviceContacts;
 
   const getLookupPhones = useCallback(
     contact => {
@@ -565,8 +555,9 @@ const LedgerAddContactScreen = ({navigation, route}) => {
       }
       const cached = JSON.parse(cachedRaw);
       const ts = cached?.ts || 0;
-      const users = Array.isArray(cached?.users) ? cached.users : [];
-    if (!ts || users.length === 0 || Date.now() - ts > APP_USERS_CACHE_TTL_MS) {
+      const hasValidUsersArray = Array.isArray(cached?.users);
+      const users = hasValidUsersArray ? cached.users : [];
+      if (!ts || !hasValidUsersArray || Date.now() - ts > APP_USERS_CACHE_TTL_MS) {
         if (isScreenActive.current) {
           setAppUsers([]);
           setInviteContacts(contactOptions);
@@ -688,6 +679,35 @@ const LedgerAddContactScreen = ({navigation, route}) => {
     await fetchAppUsers(true, normalizedContacts);
   }, [fetchAppUsers, loadDeviceContacts]);
 
+  useEffect(() => {
+    const onFocus = navigation.addListener('focus', () => {
+      isScreenActive.current = true;
+      if (hasCheckedDeviceCacheRef.current && contactOptionsCountRef.current === 0) {
+        loadDeviceContacts();
+      }
+    });
+    const onBlur = navigation.addListener('blur', () => {
+      isScreenActive.current = false;
+    });
+    return () => {
+      onFocus();
+      onBlur();
+    };
+  }, [navigation, loadDeviceContacts]);
+
+  useEffect(() => {
+    if (contactOptions.length === 0) {
+      return;
+    }
+    const runLookup = async () => {
+      const usedCache = await loadAppUsersCache();
+      if (!usedCache) {
+        fetchAppUsers();
+      }
+    };
+    runLookup();
+  }, [contactOptions, loadAppUsersCache, fetchAppUsers]);
+
   const handleInviteContact = useCallback(async (contact) => {
     setOptimisticActionId(String(contact.recordID));
     try {
@@ -805,7 +825,7 @@ const LedgerAddContactScreen = ({navigation, route}) => {
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
+      <View style={[styles.header, {paddingTop: spacing.sm + insets.top}]}>
         <Pressable
           onPress={() => {
             if (isNavigatingBack) {
@@ -826,29 +846,7 @@ const LedgerAddContactScreen = ({navigation, route}) => {
         <View style={styles.headerSpacer} />
       </View>
 
-      <View style={styles.searchContainer}>
-        <Icon name="search" size={18} color={colors.text.secondary} />
-        <TextInput
-          style={styles.searchInput}
-          value={contactSearch}
-          onChangeText={setContactSearch}
-          placeholder="Search by name or number"
-          placeholderTextColor={colors.text.light}
-          autoCorrect={false}
-          autoCapitalize="none"
-        />
-      </View>
-      {contactSearch !== debouncedSearch ? (
-        <Text style={styles.searchingText}>Searching...</Text>
-      ) : null}
-      <Pressable
-        onPress={handleRefreshContacts}
-        android_ripple={{color: 'rgba(0,0,0,0.06)'}}
-        style={({pressed}) => [styles.refreshButton, pressed && styles.refreshButtonPressed]}>
-        <Icon name="refresh" size={16} color={colors.text.secondary} />
-        <Text style={styles.refreshButtonText}>Refresh contacts</Text>
-      </Pressable>
-      <View>
+      <View style={{flex: 1}}>
           {userLookupLoading ? (
             <View style={styles.modalLookupBanner}>
               <ActivityIndicator size="small" color={colors.primary} />
@@ -858,42 +856,66 @@ const LedgerAddContactScreen = ({navigation, route}) => {
           {userLookupError ? (
             <Text style={styles.modalErrorText}>{userLookupError}</Text>
           ) : null}
-          {listReady ? (
-            sections.length > 0 ? (
-              <SectionList
-                initialNumToRender={INITIAL_RENDER_COUNT}
-                maxToRenderPerBatch={INITIAL_RENDER_COUNT}
-                windowSize={WINDOW_SIZE}
-                updateCellsBatchingPeriod={50}
-                removeClippedSubviews
-                sections={sections}
-                keyExtractor={item => String(item.recordID)}
-                renderItem={renderContactOption}
-                renderSectionHeader={renderSectionHeader}
-                contentContainerStyle={styles.modalList}
-                stickySectionHeadersEnabled={false}
-              />
-            ) : (
-              <View style={styles.modalEmpty}>
-                <Icon name="people-outline" size={48} color={colors.text.light} />
-                <Text style={styles.modalEmptyText}>
-                  {normalizedSearch ? 'No matches found' : 'No contacts found'}
-                </Text>
-                <Text style={styles.modalEmptySubtext}>
-                  {normalizedSearch
-                    ? 'Try a different name or number'
-                    : 'Try again or check contacts permission'}
-                </Text>
-              </View>
-            )
-          ) : null}
+          {sections.length > 0 ? (
+            <SectionList
+              initialNumToRender={INITIAL_RENDER_COUNT}
+              maxToRenderPerBatch={INITIAL_RENDER_COUNT}
+              windowSize={WINDOW_SIZE}
+              updateCellsBatchingPeriod={50}
+              removeClippedSubviews
+              sections={sections}
+              keyExtractor={item => String(item.recordID)}
+              renderItem={renderContactOption}
+              renderSectionHeader={renderSectionHeader}
+              contentContainerStyle={styles.modalList}
+              stickySectionHeadersEnabled={false}
+              refreshControl={
+                <RefreshControl
+                  refreshing={Boolean(userLookupLoading)}
+                  onRefresh={handleRefreshContacts}
+                  colors={[colors.primary]}
+                  tintColor={colors.primary}
+                />
+              }
+            />
+          ) : hasLoadedInitialContacts ? (
+            <View style={styles.modalEmpty}>
+              <Icon name="people-outline" size={48} color={colors.text.light} />
+              <Text style={styles.modalEmptyText}>
+                {normalizedSearch ? 'No matches found' : 'No contacts found'}
+              </Text>
+              <Text style={styles.modalEmptySubtext}>
+                {normalizedSearch
+                  ? 'Try a different name or number'
+                  : 'Try again or check contacts permission'}
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.modalLoading}>
+              <ActivityIndicator size="small" color={colors.primary} />
+              <Text style={styles.loadingText}>Loading contacts...</Text>
+            </View>
+          )}
+      </View>
+      <View style={[styles.searchBarFooter, {paddingBottom: insets.bottom}]}>
+        {contactSearch !== debouncedSearch ? (
+          <Text style={styles.searchingText}>Searching...</Text>
+        ) : null}
+        <View style={styles.searchContainer}>
+          <Icon name="search" size={18} color={colors.text.secondary} />
+          <TextInput
+            style={styles.searchInput}
+            value={contactSearch}
+            onChangeText={setContactSearch}
+            placeholder="Search by name or number"
+            placeholderTextColor={colors.text.secondary}
+            autoCorrect={false}
+            autoCapitalize="none"
+          />
+        </View>
       </View>
       {isNavigatingBack ? (
         <View pointerEvents="none" style={styles.backOverlay} />
-      ) : null}
-
-      {isOpening ? (
-        <View pointerEvents="none" style={styles.openOverlay} />
       ) : null}
     </View>
   );
@@ -943,16 +965,22 @@ const createStyles = colors => StyleSheet.create({
   headerSpacer: {
     width: 36,
   },
+  searchBarFooter: {
+    backgroundColor: colors.surfaceMuted,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
   searchContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
+    borderWidth: 1.5,
     borderColor: colors.border,
-    borderRadius: 10,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 6,
-    margin: spacing.md,
-    backgroundColor: colors.input,
+    borderRadius: 12,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    marginHorizontal: spacing.md,
+    marginVertical: spacing.sm,
+    backgroundColor: colors.card,
   },
   searchInput: {
     flex: 1,
@@ -960,27 +988,6 @@ const createStyles = colors => StyleSheet.create({
     fontSize: fontSize.regular,
     color: colors.text.primary,
     paddingVertical: 4,
-  },
-  refreshButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginHorizontal: spacing.md,
-    marginBottom: spacing.sm,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignSelf: 'flex-start',
-  },
-  refreshButtonPressed: {
-    backgroundColor: colors.surfaceMuted,
-  },
-  refreshButtonText: {
-    fontSize: fontSize.small,
-    color: colors.text.secondary,
   },
   modalLookupBanner: {
     flexDirection: 'row',
