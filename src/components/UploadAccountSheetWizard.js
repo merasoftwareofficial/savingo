@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   DeviceEventEmitter,
-  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -20,6 +19,7 @@ import {
   errorCodes,
 } from '@react-native-documents/picker';
 import ToggleSwitch from './ui/ToggleSwitch';
+import AppModal from './ui/AppModal';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
 import {useToast} from '../hooks/useToast';
@@ -475,7 +475,7 @@ const UploadAccountSheetWizard = ({visible, onClose}) => {
   const isBusy = Boolean(busyMessage);
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <AppModal visible={visible} animationType="fade" onRequestClose={onClose}>
       <View style={styles.overlay}>
         <TouchableOpacity
           style={styles.backdrop}
@@ -522,7 +522,7 @@ const UploadAccountSheetWizard = ({visible, onClose}) => {
           ) : null}
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 
@@ -535,7 +535,7 @@ const createStyles = colors =>
     },
     backdrop: {
       ...StyleSheet.absoluteFillObject,
-      backgroundColor: colors.overlay || 'rgba(0,0,0,0.45)',
+      backgroundColor: colors.overlay,
     },
     card: {
       backgroundColor: colors.card,

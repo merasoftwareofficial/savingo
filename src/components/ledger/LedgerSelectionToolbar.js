@@ -5,12 +5,18 @@ import {useTheme} from '../../context/ThemeContext';
 
 const LedgerSelectionToolbar = ({
   styles,
+  selectionType,
   selectedCount,
+  allSelected = false,
+  syncingSelectedEntry = false,
   onClearSelection,
+  onToggleSelectAll,
+  onSyncSelected,
   onCopySelected,
   onDeleteSelected,
 }) => {
   const {colors} = useTheme();
+  const showSyncAction = selectionType === 'transaction';
   return (
     <>
     <TouchableOpacity
@@ -24,6 +30,37 @@ const LedgerSelectionToolbar = ({
       {`${selectedCount} selected`}
     </Text>
     <View style={styles.selectionHeaderActions}>
+      <TouchableOpacity
+        style={styles.selectionHeaderActionButton}
+        onPress={onToggleSelectAll}
+        activeOpacity={0.8}
+        accessibilityRole="button"
+        accessibilityLabel={allSelected ? 'Deselect all' : 'Select all'}>
+        <Icon
+          name="checkmark-done-outline"
+          size={22}
+          color={allSelected ? colors.primary : colors.headerIcon}
+        />
+      </TouchableOpacity>
+      {showSyncAction ? (
+        <TouchableOpacity
+          style={styles.selectionHeaderActionButton}
+          onPress={onSyncSelected}
+          disabled={selectedCount === 0 || syncingSelectedEntry}
+          activeOpacity={0.8}
+          accessibilityRole="button"
+          accessibilityLabel="Sync selected entries">
+          <Icon
+            name="sync-outline"
+            size={21}
+            color={
+              selectedCount > 0 && !syncingSelectedEntry
+                ? colors.headerIcon
+                : colors.text.light
+            }
+          />
+        </TouchableOpacity>
+      ) : null}
       <TouchableOpacity
         style={styles.selectionHeaderActionButton}
         onPress={onCopySelected}

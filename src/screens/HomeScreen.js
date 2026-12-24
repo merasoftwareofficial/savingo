@@ -6,8 +6,8 @@ import {
   StyleSheet,
   Image,
   ScrollView,
-  Modal,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {useCurrencySymbol} from '../hooks/useCurrencySymbol';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
@@ -248,9 +248,8 @@ const HomeScreen = ({ route, navigation }) => {
         </View>
       </View>
 
-      <Modal
+      <AppModal
         visible={showLogoutPopup}
-        transparent={true}
         animationType="fade"
         onRequestClose={() => {
           if (!logoutProcessing) {
@@ -290,12 +289,11 @@ const HomeScreen = ({ route, navigation }) => {
             </TouchableOpacity>
           </View>
         </View>
-      </Modal>
+      </AppModal>
 
       {/* Setup Completion Popup */}
-      <Modal
+      <AppModal
         visible={showSetupPopup}
-        transparent={true}
         animationType="fade"
         onRequestClose={handleRemindLater}>
         <View style={[styles.modalOverlay, {backgroundColor: colors.overlay}]}>
@@ -318,7 +316,7 @@ const HomeScreen = ({ route, navigation }) => {
             </TouchableOpacity>
           </View>
         </View>
-      </Modal>
+      </AppModal>
     </ScrollView>
   );
 };

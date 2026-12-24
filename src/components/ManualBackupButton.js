@@ -136,7 +136,16 @@ const ManualBackupButton = ({
       startFakeProgress();
       await new Promise(resolve => requestAnimationFrame(resolve));
       await new Promise(resolve => setTimeout(resolve, 100));
-      await runManualBackupNow();
+      const result = await runManualBackupNow();
+      if (result?.skipped) {
+        setProgressTitle('Already backed up');
+        setProgressSubtitle('No new changes since last backup.');
+        finishFakeProgress();
+        await waitMinVisible();
+        closeProgressModal();
+        showToast('Everything is already backed up', 'success');
+        return;
+      }
       setProgressTitle('Backup finished');
       setProgressSubtitle('Backup completed.');
       finishFakeProgress();

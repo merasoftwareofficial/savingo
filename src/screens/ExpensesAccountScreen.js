@@ -11,7 +11,6 @@ import {
   TouchableOpacity,
   Image,
   ActivityIndicator,
-  Modal,
   Dimensions,
   Animated,
   Easing,
@@ -22,6 +21,7 @@ import {
   Platform,
   DeviceEventEmitter,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import DateTimePicker from '@react-native-community/datetimepicker/src/datetimepicker';
@@ -80,6 +80,10 @@ import {
   getActiveRecurringSchedules,
   SCHEDULE_EXECUTED_EVENT,
 } from '../services/recurringDatabase';
+import {
+  getSessionBackDate,
+  clearSessionBackDate,
+} from '../services/accountsEntryDateSession';
 import {
   canApplyAmountEditWithEntries,
   canWithdrawAtTimestampWithEntries,
@@ -277,7 +281,9 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
   const [loading, setLoading] = useState(false);
   const [transactions, setTransactions] = useState([]);
   const [totalBalance, setTotalBalance] = useState(0);
-  const [entryDate, setEntryDate] = useState(new Date());
+  const [entryDate, setEntryDate] = useState(
+    () => getSessionBackDate() || new Date(),
+  );
   const [showEntryDatePicker, setShowEntryDatePicker] = useState(false);
   const [showEntryTimePicker, setShowEntryTimePicker] = useState(false);
   const [withdrawModalVisible, setWithdrawModalVisible] = useState(false);
@@ -878,7 +884,7 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
 
   useEffect(() => {
     if (withdrawModalVisible || requestModalVisible || transferModalVisible) {
-      setEntryDate(new Date());
+      setEntryDate(getSessionBackDate() || new Date());
       setShowEntryDatePicker(false);
       setShowEntryTimePicker(false);
     }
@@ -2938,6 +2944,17 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
                   {formatEntryTime(entryDate)}
                 </Text>
               </TouchableOpacity>
+              {getSessionBackDate() ? (
+                <TouchableOpacity
+                  style={styles.entryDateTimeButton}
+                  onPress={() => {
+                    clearSessionBackDate();
+                    setEntryDate(new Date());
+                  }}>
+                  <Text style={styles.entryDateTimeLabel}>Back-Date</Text>
+                  <Text style={styles.entryDateTimeValue}>Today</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
             {showEntryDatePicker && (
               <DateTimePicker
@@ -3421,9 +3438,8 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
         </View>
       </AmountEntryView>
 
-      <Modal
+      <AppModal
         visible={receiptPreviewVisible}
-        transparent
         animationType="fade"
         onRequestClose={closeReceiptPreview}>
         <View style={styles.previewOverlay}>
@@ -3440,12 +3456,10 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
             />
           </View>
         </View>
-      </Modal>
+      </AppModal>
 
-      <Modal
+      <AppModal
         visible={optionsVisible}
-        transparent
-        animationType="none"
         onRequestClose={closeOptionsMenu}>
         <Animated.View
           style={[
@@ -3463,6 +3477,7 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
               styles.optionsContainer,
               {
                 backgroundColor: popupSurfaceColor,
+                paddingBottom: Math.max(spacing.md, insets.bottom + spacing.xs),
                 shadowColor: themeColors.shadow || colors.black,
               },
               {transform: [{translateY: optionsContentTranslateY}]},
@@ -3678,7 +3693,7 @@ const ExpensesAccountDetailScreen = ({route, navigation}) => {
             </TouchableOpacity>
           </Animated.View>
         </Animated.View>
-      </Modal>
+      </AppModal>
 
       <DropdownPopup
         visible={menuVisible}

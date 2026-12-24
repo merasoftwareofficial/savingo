@@ -2,15 +2,16 @@ import React, {useEffect, useRef} from 'react';
 import {
   ActivityIndicator,
   Animated,
-  Modal,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {fontSize, fontWeight, spacing} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
+import AppModal from './ui/AppModal';
 
 const EditRemarkModalSheet = ({
   visible,
@@ -23,6 +24,7 @@ const EditRemarkModalSheet = ({
   placeholder = 'Remark',
 }) => {
   const {colors} = useTheme();
+  const insets = useSafeAreaInsets();
   const slideAnim = useRef(new Animated.Value(0)).current;
   const styles = React.useMemo(() => createStyles(colors), [colors]);
 
@@ -51,10 +53,8 @@ const EditRemarkModalSheet = ({
   };
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
-      animationType="none"
       onRequestClose={onClose}>
       <View style={styles.modalOverlay}>
         <TouchableOpacity
@@ -62,7 +62,7 @@ const EditRemarkModalSheet = ({
           activeOpacity={1}
           onPress={onClose}
         />
-        <Animated.View style={[styles.modalSheet, sheetAnimatedStyle]}>
+        <Animated.View style={[styles.modalSheet, {paddingBottom: Math.max(spacing.xl, insets.bottom + spacing.md)}, sheetAnimatedStyle]}>
           <View style={styles.modalHandle} />
           <Text style={styles.modalTitle}>Edit Remark</Text>
           <TextInput
@@ -86,7 +86,7 @@ const EditRemarkModalSheet = ({
           </TouchableOpacity>
         </Animated.View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

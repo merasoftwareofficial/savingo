@@ -2,17 +2,16 @@ import React, {useEffect, useState} from 'react';
 import {Image, Text, TouchableOpacity, View} from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useTheme} from '../../context/ThemeContext';
+import ManualBackupButton from '../ManualBackupButton';
 
 const LedgerContactHeader = ({
   styles,
   onBackPress,
   onProfilePress,
-  onMenuPress,
   headerAvatarUri,
   headerInitial,
   contactName,
   headerPhone,
-  menuButtonRef,
 }) => {
   const {colors} = useTheme();
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -53,16 +52,13 @@ const LedgerContactHeader = ({
         ) : null}
       </View>
     </TouchableOpacity>
-    <View ref={menuButtonRef} collapsable={false}>
-      <TouchableOpacity
-        style={styles.menuButton}
-        onPress={onMenuPress}
-        accessibilityRole="button"
-        accessibilityLabel="Contact menu"
-        activeOpacity={0.8}>
-        <Icon name="ellipsis-vertical" size={24} color={colors.headerIcon} />
-      </TouchableOpacity>
-    </View>
+    <ManualBackupButton
+      iconColor={colors.headerIcon}
+      iconSize={21}
+      style={styles.backupButton}
+      iconWrapperStyle={styles.backupIconWrapper}
+      spinnerStyle={styles.backupSpinner}
+    />
   </>
   );
 };

@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   Pressable,
   StyleSheet,
-  ActivityIndicator,
   Animated,
   Dimensions,
   Easing,
@@ -16,18 +15,10 @@ import Icon from 'react-native-vector-icons/Ionicons';
 import {useNavigation} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {spacing, fontSize, fontWeight, radius, typography} from '../utils/theme';
-import {
-  getLatestBackupForCurrentUser,
-  getRestoreImpact,
-  restoreBackupByIdFlow,
-} from '../services/backupService';
-import {formatRestoreWarning} from '../services/backupFiles';
 import TexturedSurface from './TexturedSurface';
 import ToggleSwitch from './ui/ToggleSwitch';
 import DropdownPopup from './ui/popups/DropdownPopup';
 import DestructiveCaptchaModal from './DestructiveCaptchaModal';
-import RNRestart from 'react-native-restart';
-import SetupRequirePopup from './setuprequirepopup';
 import ManualBackupButton from './ManualBackupButton';
 import UploadAccountSheetWizard from './UploadAccountSheetWizard';
 import {
@@ -35,7 +26,6 @@ import {
   getStrictEcoSnapshot,
 } from '../services/strictEcoService';
 import {runStrictEcoToggleFlow} from '../services/strictEcoCoordinator';
-import {getBackupProfileGateState} from '../utils/profileSetupGate';
 import {useTheme} from '../context/ThemeContext';
 import {useAppAlert} from '../context/AppAlertContext';
 
@@ -50,7 +40,9 @@ const getGreeting = () => {
   return 'Good evening';
 };
 
-const Header = ({user}) => {
+const Header = ({user, activeTab = ''}) => {
+  const showAccountOptions =
+    activeTab === 'Accounts' || activeTab === 'Dashboard';
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const {colors} = useTheme();
@@ -73,7 +65,6 @@ const Header = ({user}) => {
   const headerIconColor = colors.headerIcon;
   const headerTextColor = colors.headerText;
   const [strictEcoEnabled, setStrictEcoEnabled] = useState(false);
-  const [restoreRunning, setRestoreRunning] = useState(false);
   const [strictEcoCaptchaVisible, setStrictEcoCaptchaVisible] = useState(false);
   const [strictEcoCaptchaConfig, setStrictEcoCaptchaConfig] = useState({
     title: 'Final Security Check',
@@ -83,16 +74,13 @@ const Header = ({user}) => {
     loadingLabel: 'Processing...',
   });
   const [menuVisible, setMenuVisible] = useState(false);
-  const [showBackupGatePopup, setShowBackupGatePopup] = useState(false);
   const [uploadWizardVisible, setUploadWizardVisible] = useState(false);
-  const [backupGateMessage, setBackupGateMessage] = useState('');
-  const [backupGateUser, setBackupGateUser] = useState({});
   const [menuAnchor, setMenuAnchor] = useState({x: 0, y: 0, width: 36, height: 36});
   const menuAnim = useRef(new Animated.Value(0)).current;
   const menuButtonRef = useRef(null);
   const strictEcoCaptchaResolverRef = useRef(null);
   const {width: screenWidth} = Dimensions.get('window');
-  const menuWidth = 280;
+  const menuWidth = showAccountOptions ? 224 : 128;
   const menuLeft = Math.min(
     Math.max(spacing.md, menuAnchor.x + menuAnchor.width - menuWidth),
     Math.max(spacing.md, screenWidth - menuWidth - spacing.md)
@@ -194,23 +182,22 @@ const Header = ({user}) => {
     menuCard: {
       position: 'absolute',
       backgroundColor: colors.card,
-      borderRadius: 20,
+      borderRadius: 12,
       borderWidth: 1,
       borderColor: colors.border,
       paddingHorizontal: spacing.md,
-      paddingVertical: spacing.sm + 2,
+      paddingVertical: 6,
       shadowColor: colors.shadow,
-      shadowOffset: {width: 0, height: 16},
+      shadowOffset: {width: 0, height: 10},
       shadowOpacity: 0.14,
-      shadowRadius: 24,
+      shadowRadius: 18,
       elevation: 10,
     },
     menuRow: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      minHeight: 52,
-      borderRadius: 14,
+      minHeight: 42,
     },
     menuItemLeft: {
       flexDirection: 'row',
@@ -221,9 +208,7 @@ const Header = ({user}) => {
     menuRowLabel: {
       fontSize: 15,
       color: colors.text.primary,
-      fontWeight: fontWeight.medium,
-      marginRight: spacing.sm,
-      marginLeft: 12,
+      fontWeight: fontWeight.regular || '400',
     },
     menuDivider: {
       height: 1,
@@ -329,69 +314,14 @@ const Header = ({user}) => {
     showHeaderMenu();
   };
 
-  const executeRestoreLatestBackup = async latest => {
-    try {
-      setRestoreRunning(true);
-      await restoreBackupByIdFlow({fileId: latest.id});
-      themedAlert('Restore Complete', 'Backup restored successfully.', [
-        {
-          text: 'OK',
-          onPress: () => RNRestart.Restart(),
-        },
-      ]);
-    } catch (error) {
-      console.error('Restore flow failed:', error);
-      themedAlert('Restore Failed', 'Unable to restore backup.');
-    } finally {
-      setRestoreRunning(false);
-    }
-  };
-
-  // The backup is looked up first, so the confirmation can say what this
-  // phone would lose.
-  const handleRestoreLatestPress = async () => {
-    if (restoreRunning) {
-      return;
-    }
-    closeHeaderMenu();
-    try {
-      const gate = await getBackupProfileGateState(user);
-      if (!gate.ready) {
-        setBackupGateMessage(gate.message || 'Complete profile setup to use backup and restore');
-        setBackupGateUser(gate.user || {});
-        setShowBackupGatePopup(true);
-        return;
-      }
-      setRestoreRunning(true);
-      const {latest} = await getLatestBackupForCurrentUser();
-      if (!latest) {
-        themedAlert('No Backup Found', 'No backup available in Drive.');
-        return;
-      }
-      const warning = formatRestoreWarning(await getRestoreImpact(latest));
-      themedAlert(
-        'Restore Backup',
-        warning,
-        [
-          {text: 'Cancel', style: 'cancel'},
-          {
-            text: 'Restore',
-            style: 'destructive',
-            onPress: () => executeRestoreLatestBackup(latest),
-          },
-        ]
-      );
-    } catch (error) {
-      console.error('Restore lookup failed:', error);
-      themedAlert('Restore Failed', 'Unable to restore backup.');
-    } finally {
-      setRestoreRunning(false);
-    }
-  };
-
   const handleOpenUploadAccountSheet = () => {
     closeHeaderMenu();
     setUploadWizardVisible(true);
+  };
+
+  const handleOpenSettings = () => {
+    closeHeaderMenu();
+    navigation.navigate('Settings');
   };
 
   const handleStrictEcoToggle = nextValue => {
@@ -431,11 +361,6 @@ const Header = ({user}) => {
     }
     setStrictEcoCaptchaVisible(false);
   }, []);
-
-  const handleOpenProfileSetupFromBackupGate = () => {
-    setShowBackupGatePopup(false);
-    navigation.navigate('ProfileSetup', {user: backupGateUser || {}});
-  };
 
   return (
     <TexturedSurface
@@ -481,6 +406,8 @@ const Header = ({user}) => {
             <TouchableOpacity
               style={styles.menuButton}
               onPress={openHeaderMenu}
+              accessibilityRole="button"
+              accessibilityLabel="Menu"
               activeOpacity={0.8}>
               <Icon name="ellipsis-vertical" size={22} color={headerIconColor} />
             </TouchableOpacity>
@@ -508,79 +435,31 @@ const Header = ({user}) => {
             ],
           },
         ]}>
-            <View style={styles.menuRow}>
-              <View style={styles.menuItemLeft}>
-                <Icon name="leaf-outline" size={22} color={colors.text.primary} />
-                <Text style={styles.menuRowLabel}>Strict Eco system</Text>
-              </View>
-              <ToggleSwitch
-                value={strictEcoEnabled}
-                onValueChange={handleStrictEcoToggle}
-              />
-            </View>
-            <TouchableOpacity
-              style={styles.menuRow}
-              activeOpacity={0.8}
-              disabled={restoreRunning}
-              onPress={handleRestoreLatestPress}>
-              <View style={styles.menuItemLeft}>
-                <Icon
-                  name="cloud-download-outline"
-                  size={22}
-                  color={colors.text.primary}
-                />
-                <Text style={styles.menuRowLabel}>Restore Last Backup</Text>
-              </View>
-              {restoreRunning ? (
-                <ActivityIndicator size="small" color={colors.primary} />
-              ) : (
-                <Icon name="chevron-forward" size={20} color={colors.text.light} />
-              )}
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.menuRow}
-              activeOpacity={0.8}
-              disabled={restoreRunning}
-              onPress={handleOpenUploadAccountSheet}>
-              <View style={styles.menuItemLeft}>
-                <Icon
-                  name="cloud-upload-outline"
-                  size={22}
-                  color={colors.text.primary}
-                />
-                <Text style={styles.menuRowLabel}>Upload Account Sheet</Text>
-              </View>
-              <Icon name="chevron-forward" size={20} color={colors.text.light} />
-            </TouchableOpacity>
-            <View style={styles.menuDivider} />
-            <Text style={styles.menuHintText}>
-              Restore will replace current local data.
-            </Text>
-            {restoreRunning ? (
-              <View style={styles.menuBusyRow}>
-                <ActivityIndicator size="small" color={colors.primary} />
-                <Text style={styles.menuBusyText}>Preparing restore...</Text>
-              </View>
+            {showAccountOptions ? (
+              <>
+                <View style={styles.menuRow}>
+                  <Text style={styles.menuRowLabel}>Strict Eco system</Text>
+                  <ToggleSwitch
+                    value={strictEcoEnabled}
+                    onValueChange={handleStrictEcoToggle}
+                  />
+                </View>
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  activeOpacity={0.75}
+                  onPress={handleOpenUploadAccountSheet}>
+                  <Text style={styles.menuRowLabel}>Upload Account Sheet</Text>
+                </TouchableOpacity>
+              </>
             ) : null}
-            <View style={styles.menuDivider} />
-            <View style={styles.menuStateRow}>
-              <Text style={styles.menuStateLabel}>Strict Eco</Text>
-              <Text style={styles.menuStateValue}>
-                {strictEcoEnabled ? 'ON' : 'OFF'}
-              </Text>
-            </View>
+            <TouchableOpacity
+              style={styles.menuRow}
+              activeOpacity={0.75}
+              onPress={handleOpenSettings}>
+              <Text style={styles.menuRowLabel}>Settings</Text>
+            </TouchableOpacity>
       </DropdownPopup>
 
-      <SetupRequirePopup
-        visible={showBackupGatePopup}
-        title="Complete your basic details"
-        description={backupGateMessage || 'Username is required'}
-        primaryText="Update Profile Setup"
-        secondaryText="Remind me later"
-        onPrimaryPress={handleOpenProfileSetupFromBackupGate}
-        onSecondaryPress={() => setShowBackupGatePopup(false)}
-        onClose={() => setShowBackupGatePopup(false)}
-      />
       <DestructiveCaptchaModal
         visible={strictEcoCaptchaVisible}
         onClose={closeStrictEcoCaptchaModal}

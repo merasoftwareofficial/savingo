@@ -96,7 +96,7 @@ Logout: More → scroll to bottom → LOGOUT → confirm. Local data clears, Dri
 
 --- GENERAL ---
 Getting started: Login → setup profile → create account → add transactions → view Dashboard.
-Report bug: More → Help & Support → WhatsApp / Call / Send Feedback.
+Report bug: More → Help & support → Email Support (savingo.official@gmail.com).
 Contact support through More → Help & Support.
 App version: More → About App → version number shown.
 

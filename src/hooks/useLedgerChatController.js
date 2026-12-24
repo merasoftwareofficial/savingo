@@ -498,7 +498,11 @@ const useLedgerChatController = ({
       return;
     }
 
-    if (isFreshUninstalledCache) {
+    const selfUid = String(getAuth()?.currentUser?.uid || '').trim();
+    const contactPeerId = derivePeerUserId(contact);
+    const isSelfContact = Boolean(selfUid && contactPeerId && contactPeerId === selfUid);
+
+    if (isFreshUninstalledCache && !isSelfContact) {
       setAppUser(null);
       setIsAppUser(false);
       setLoadingChat(false);
@@ -520,8 +524,16 @@ const useLedgerChatController = ({
       let user = null;
       let hasPhoneIdentity = false;
 
-      // Try phone-based lookup if any phone exists
-      if (lookupPhones.length > 0) {
+      // Self-contact acts as Saved Notes / self-chat (never stuck in uninstalled state).
+      if (isSelfContact) {
+        user = {
+          userId: selfUid,
+          firebaseUid: selfUid,
+          displayName: contact?.displayName || contact?.savedName || 'You',
+          appInstallState: INSTALL_STATE_INSTALLED,
+          photoURL: contact?.photoURL || contact?.photo_url || '',
+        };
+      } else if (lookupPhones.length > 0) {
         hasPhoneIdentity = true;
         const usersMap = await batchSearchUsers(lookupPhones);
         if (isStaleRequest()) {
@@ -969,10 +981,10 @@ const useLedgerChatController = ({
       showToast('This user is no longer available on the app', 'error');
       return;
     }
-    const now = Number(pressedAt) || Date.now();
-    const messageId =
-      String(retryMessageId || '').trim() ||
-      `msg_${now}_${Math.random().toString(36).substr(2, 9)}`;
+      const now = Number(pressedAt) || Date.now();
+      const messageId =
+        String(retryMessageId || '').trim() ||
+        `msg_${now}_${Math.random().toString(36).substr(2, 9)}`;
     const receiverId = appUser.firebaseUid || appUser.userId;
     const fallbackLabel = messageType === 'voice' ? 'Voice message' : 'Photo';
     const messageText = String(text || '').trim() || fallbackLabel;
@@ -1046,9 +1058,94 @@ const useLedgerChatController = ({
     }
   }, [appUser, contact, currentUserId, persistDraftContactOnce, setAppUser, setIsAppUser, setUnifiedTimeline, showToast]);
 
+  const handleSendParchiiMessage = useCallback(async ({
+    conversationId: targetConversationId,
+    messageId: retryMessageId = '',
+    summaryText,
+    parchiiJson,
+    pressedAt = 0,
+  }) => {
+    if (!targetConversationId || !appUser || !parchiiJson) {
+      return null;
+    }
+    if (!isUserInstalled(appUser)) {
+      setAppUser(null);
+      setIsAppUser(false);
+      showToast('This user is no longer available on the app', 'error');
+      return null;
+    }
+      const now = Number(pressedAt) || Date.now();
+      const messageId =
+        String(retryMessageId || '').trim() ||
+        `msg_${now}_${Math.random().toString(36).substr(2, 9)}`;
+    const receiverId = appUser.firebaseUid || appUser.userId;
+    const messageText = String(summaryText || 'Parchii').trim() || 'Parchii';
+
+    const optimisticMessage = {
+      id: `msg-${messageId}`,
+      type: 'message',
+      timestamp: now,
+      data: {
+        message_id: messageId,
+        message_text: messageText,
+        message_type: 'parchii',
+        transaction_request_data: parchiiJson,
+        sender_id: currentUserId || '',
+        receiver_id: receiverId,
+        delivery_status: 'sending',
+        local_only: true,
+        is_read: 0,
+        timestamp: now,
+      },
+    };
+    setUnifiedTimeline(prev => [
+      optimisticMessage,
+      ...(prev || []).filter(item => item.id !== optimisticMessage.id),
+    ]);
+
+    try {
+      await sendMessageToUser(receiverId, {
+        conversationId: targetConversationId,
+        messageId,
+        contactRecordId: String(contact?.recordID || ''),
+        messageText,
+        messageType: 'parchii',
+        transactionRequestData: parchiiJson,
+        expectedSenderId: currentUserId,
+        timestamp: now,
+        onPersisted: async () => {
+          const saved = getMessageById(messageId);
+          if (saved) setUnifiedTimeline(prev => upsertChatTimelineMessage(prev, saved));
+          persistDraftContactOnce();
+        },
+      });
+      const saved = getMessageById(messageId);
+      if (saved) setUnifiedTimeline(prev => upsertChatTimelineMessage(prev, saved));
+      return messageId;
+    } catch (error) {
+      console.error('Failed to send parchii message:', error);
+      setUnifiedTimeline(prev =>
+        (prev || []).map(item =>
+          item.id === optimisticMessage.id
+            ? {...item, data: {...item.data, delivery_status: 'failed'}}
+            : item,
+        ),
+      );
+      if (error?.code === 'RECEIVER_UNAVAILABLE') {
+        setIsAppUser(false);
+        setAppUser(null);
+        showToast?.('This user is no longer available on Savingo.', 'error');
+      } else {
+        showToast?.(error?.message || 'Failed to send parchii slip', 'error');
+      }
+      return null;
+    }
+  }, [appUser, contact, currentUserId, persistDraftContactOnce, setAppUser, setIsAppUser, setUnifiedTimeline, showToast]);
+
   return {
     handleSendMessage,
     handleSendMediaMessage,
+    handleSendParchiiMessage,
     loadCachedChatIdentity,
     mapContactToAppUser,
     resolvePeerUserIdForSync,

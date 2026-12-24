@@ -100,7 +100,7 @@ const AppNavigator = ({onReady, onRouteChange}) => {
         initialRouteName="Boot"
         screenOptions={{
           headerShown: false,
-          detachInactiveScreens: true,
+          detachInactiveScreens: false,
           animation: 'slide_from_right',
           cardStyle: {backgroundColor: colors.background},
         }}>

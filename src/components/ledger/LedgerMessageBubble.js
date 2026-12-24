@@ -23,6 +23,7 @@ import {
   subscribeVoicePlayback,
   toggleVoicePlayback,
 } from '../../services/voicePlayerManager';
+import {formatParchiiAmount, parseParchiiPayload} from '../../utils/parchiiPayload';
 import {fontSize, spacing} from '../../utils/theme';
 
 // A just-sent optimistic bubble mounts within this window; older rows mount without the entry animation.
@@ -30,10 +31,15 @@ const FRESH_SEND_WINDOW_MS = 1500;
 
 // Primitive message props let unchanged rows skip rendering after a timeline reload.
 const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
-  imageUri = '', mediaDurationMs = 0, isPlayed = false, deliveryStatusValue,
+  imageUri = '', mediaDurationMs = 0, isPlayed = false, transactionRequestData = '',
+  currencySymbol = '₹', deliveryStatusValue,
   isSent, isSelected, isSelectionMode, showDate, timelineSpacing,
   styles, colors, enterSelectionMode, toggleMessageSelection, onRetry,
-  onImagePress, onVoicePlayed, ownerId, receiverId, conversationId}) => {
+  onImagePress, onVoicePlayed, onSlipPress, ownerId, receiverId, conversationId}) => {
+  const parsedParchii = useMemo(
+    () => (messageType === 'parchii' ? parseParchiiPayload(transactionRequestData) : null),
+    [messageType, transactionRequestData],
+  );
   const [imageMissing, setImageMissing] = useState(
     () => messageType === 'image' && getCachedMediaAvailability(imageUri) === false,
   );
@@ -49,8 +55,9 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
   const resolvedImageUri = messageType === 'image' ? toMediaFileUri(imageUri) : null;
   const resolvedVoiceAbsPath = messageType === 'voice' ? toAbsoluteMediaPath(imageUri) : '';
   const showCaption =
-    messageType === 'text' ||
-    (messageType === 'image' && Boolean(String(text || '').trim()) && String(text || '').trim() !== 'Photo');
+    (messageType === 'text' ||
+      (messageType === 'image' && Boolean(String(text || '').trim()) && String(text || '').trim() !== 'Photo') ||
+      (messageType === 'parchii' && !parsedParchii));
 
   useEffect(() => {
     if (messageType !== 'image' && messageType !== 'voice') {
@@ -209,11 +216,22 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
                   messageType,
                   imageUri,
                   mediaDurationMs,
+                  transactionRequestData,
                   pressedAt: timestamp,
                   ownerId,
                   receiverId,
                   conversationId,
                   consumed: true,
+                });
+                return;
+              }
+              if (parsedParchii && onSlipPress) {
+                onSlipPress({
+                  messageId,
+                  text,
+                  transactionRequestData,
+                  isSent,
+                  timestamp,
                 });
               }
               return;
@@ -381,6 +399,159 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
                   </TouchableOpacity>
                 )
               ) : null}
+              {parsedParchii ? (
+                <View style={localBubbleStyles.parchiiWrap}>
+                  <View style={localBubbleStyles.parchiiHeader}>
+                    <View style={localBubbleStyles.parchiiTitleRow}>
+                      <Icon
+                        name="receipt-outline"
+                        size={15}
+                        color={isSent ? '#FFFFFF' : colors.primary}
+                      />
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiTitle,
+                          {color: isSent ? '#FFFFFF' : colors.text.primary},
+                        ]}
+                        numberOfLines={1}>
+                        {parsedParchii.title || 'Slip'}
+                      </Text>
+                    </View>
+                    <View
+                      style={[
+                        localBubbleStyles.parchiiBadge,
+                        {
+                          backgroundColor: isSent
+                            ? 'rgba(255,255,255,0.18)'
+                            : parsedParchii.entryType === 'paid'
+                              ? 'rgba(220,38,38,0.12)'
+                              : 'rgba(22,163,74,0.12)',
+                        },
+                      ]}>
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiBadgeText,
+                          {
+                            color: isSent
+                              ? '#FFFFFF'
+                              : parsedParchii.entryType === 'paid'
+                                ? colors.error
+                                : colors.success,
+                          },
+                        ]}>
+                        {parsedParchii.entryType === 'paid' ? 'PAID' : 'GET'}
+                      </Text>
+                    </View>
+                  </View>
+                  <View
+                    style={[
+                      localBubbleStyles.parchiiDivider,
+                      {
+                        backgroundColor: isSent
+                          ? 'rgba(255,255,255,0.22)'
+                          : colors.border,
+                      },
+                    ]}
+                  />
+                  {parsedParchii.items.slice(0, 4).map((item, idx) => (
+                    <View key={`${item.name}_${idx}`} style={localBubbleStyles.parchiiRow}>
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiItemName,
+                          {color: isSent ? 'rgba(255,255,255,0.95)' : colors.text.primary},
+                        ]}
+                        numberOfLines={1}>
+                        {`${idx + 1}. ${item.name}`}
+                      </Text>
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiItemPrice,
+                          {color: isSent ? '#FFFFFF' : colors.text.primary},
+                        ]}>
+                        {`${currencySymbol}${formatParchiiAmount(item.price)}`}
+                      </Text>
+                    </View>
+                  ))}
+                  {parsedParchii.items.length > 4 ? (
+                    <Text
+                      style={[
+                        localBubbleStyles.parchiiMoreHint,
+                        {color: isSent ? 'rgba(255,255,255,0.85)' : colors.primary},
+                      ]}>
+                      {`+${parsedParchii.items.length - 4} more items • Tap to view`}
+                    </Text>
+                  ) : null}
+                  <View
+                    style={[
+                      localBubbleStyles.parchiiDivider,
+                      {
+                        backgroundColor: isSent
+                          ? 'rgba(255,255,255,0.22)'
+                          : colors.border,
+                      },
+                    ]}
+                  />
+                  <View style={localBubbleStyles.parchiiTotalRow}>
+                    <Text
+                      style={[
+                        localBubbleStyles.parchiiTotalLabel,
+                        {color: isSent ? 'rgba(255,255,255,0.9)' : colors.text.secondary},
+                      ]}>
+                      {`Total (${parsedParchii.items.length} ${parsedParchii.items.length === 1 ? 'item' : 'items'})`}
+                    </Text>
+                    <Text
+                      style={[
+                        localBubbleStyles.parchiiTotalAmount,
+                        {color: isSent ? '#FFFFFF' : colors.text.primary},
+                      ]}>
+                      {`${currencySymbol}${formatParchiiAmount(parsedParchii.totalAmount)}`}
+                    </Text>
+                  </View>
+                  <View style={localBubbleStyles.parchiiFooterRow}>
+                    {parsedParchii.confirmedByReceiver ? (
+                      <View style={localBubbleStyles.parchiiStatusRow}>
+                        <Icon
+                          name="checkmark-circle"
+                          size={12}
+                          color={isSent ? '#A7F3D0' : colors.success}
+                        />
+                        <Text
+                          style={[
+                            localBubbleStyles.parchiiStatusText,
+                            {color: isSent ? '#A7F3D0' : colors.success},
+                          ]}>
+                          Confirmed
+                        </Text>
+                      </View>
+                    ) : !isSent ? (
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiStatusText,
+                          {color: colors.primary},
+                        ]}>
+                        Tap to view & confirm
+                      </Text>
+                    ) : (
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiStatusText,
+                          {color: 'rgba(255,255,255,0.78)'},
+                        ]}>
+                        Tap to view / edit
+                      </Text>
+                    )}
+                    {parsedParchii.editedAt > 0 ? (
+                      <Text
+                        style={[
+                          localBubbleStyles.parchiiEditedTag,
+                          {color: isSent ? 'rgba(255,255,255,0.78)' : colors.text.secondary},
+                        ]}>
+                        Edited
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
               {showCaption ? (
                 <Text style={[styles.chatMessageText, isSent && styles.chatMessageTextSent]}>{text}</Text>
               ) : null}
@@ -480,6 +651,95 @@ const localBubbleStyles = StyleSheet.create({
     height: 7,
     borderRadius: 3.5,
     backgroundColor: '#22C55E',
+  },
+  parchiiWrap: {
+    minWidth: 220,
+    marginBottom: 4,
+  },
+  parchiiHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  parchiiTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
+  },
+  parchiiTitle: {
+    fontSize: fontSize.small,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  parchiiBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  parchiiBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  parchiiDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginVertical: 6,
+  },
+  parchiiRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingVertical: 2,
+  },
+  parchiiItemName: {
+    flex: 1,
+    fontSize: fontSize.small - 1,
+  },
+  parchiiItemPrice: {
+    fontSize: fontSize.small - 1,
+    fontWeight: '600',
+  },
+  parchiiMoreHint: {
+    fontSize: 11,
+    fontWeight: '600',
+    paddingVertical: 2,
+  },
+  parchiiFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 5,
+    gap: spacing.sm,
+  },
+  parchiiStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  parchiiStatusText: {
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  parchiiEditedTag: {
+    fontSize: 10,
+    fontStyle: 'italic',
+  },
+  parchiiTotalRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  parchiiTotalLabel: {
+    fontSize: fontSize.xs,
+    fontWeight: '600',
+  },
+  parchiiTotalAmount: {
+    fontSize: fontSize.medium,
+    fontWeight: '700',
   },
 });
 

@@ -277,6 +277,7 @@ const buildLedgerEvent = (op, params) => {
     version: 1,
     idempotencyKey: String(params?.idempotencyKey || defaultIdempotencyKey),
     imageUri: String(params?.imageUri || ''),
+    parchiiData: String(params?.parchiiData || ''),
     mediaId: String(params?.mediaId || ''),
     mediaMimeType: String(params?.mediaMimeType || ''),
   };

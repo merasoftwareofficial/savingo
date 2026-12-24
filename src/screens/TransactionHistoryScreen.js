@@ -2,7 +2,6 @@ import React, {useCallback, useMemo, useState} from 'react';
 import {
   ActivityIndicator,
   FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -10,6 +9,7 @@ import {
   View,
   Image,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import DashboardPeriodFilter from '../components/DashboardPeriodFilter';
@@ -251,9 +251,8 @@ const TransactionHistoryScreen = ({route, navigation}) => {
         />
       )}
 
-      <Modal
+      <AppModal
         visible={!!previewUri}
-        transparent
         animationType="fade"
         onRequestClose={() => setPreviewUri('')}>
         <Pressable style={styles.previewOverlay} onPress={() => setPreviewUri('')}>
@@ -264,7 +263,7 @@ const TransactionHistoryScreen = ({route, navigation}) => {
             </TouchableOpacity>
           </Pressable>
         </Pressable>
-      </Modal>
+      </AppModal>
     </View>
   );
 };

@@ -1,5 +1,10 @@
 import {open} from 'react-native-quick-sqlite';
 import {deleteLocalMedia} from './mediaStorageService';
+import {
+  normalizeParchiiItemKey,
+  normalizeParchiiItemName,
+  parseParchiiPrice,
+} from '../utils/parchiiPayload';
 
 export const getLedgerTransactionsPage = (
   recordId,
@@ -125,6 +130,7 @@ export const initLedgerDatabase = () => {
               sync_tag TEXT,
               is_deleted INTEGER NOT NULL DEFAULT 0,
               image_uri TEXT,
+              parchii_data TEXT,
               transaction_date INTEGER NOT NULL,
               created_at INTEGER NOT NULL,
               edit_count INTEGER NOT NULL DEFAULT 0,
@@ -199,6 +205,13 @@ export const initLedgerDatabase = () => {
           // Optional receipt/bill image relative path.
           try {
             db.execute(`ALTER TABLE ledger_transactions ADD COLUMN image_uri TEXT`);
+          } catch (e) {
+            // Column already exists, ignore
+          }
+
+          // Optional serialized Parchii itemized slip JSON.
+          try {
+            db.execute(`ALTER TABLE ledger_transactions ADD COLUMN parchii_data TEXT`);
           } catch (e) {
             // Column already exists, ignore
           }
@@ -317,6 +330,24 @@ export const initLedgerDatabase = () => {
             'CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT)',
           );
 
+          // Personal permanent item catalog for Parchii fast autocomplete.
+          db.execute(`
+            CREATE TABLE IF NOT EXISTS parchii_item_catalog (
+              item_key TEXT PRIMARY KEY,
+              display_name TEXT NOT NULL,
+              last_price REAL NOT NULL DEFAULT 0,
+              use_count INTEGER NOT NULL DEFAULT 1,
+              updated_at INTEGER NOT NULL
+            )
+          `);
+          try {
+            db.execute(
+              'CREATE INDEX IF NOT EXISTS idx_parchii_catalog_rank ON parchii_item_catalog(use_count DESC, updated_at DESC)',
+            );
+          } catch (e) {
+            // Index already exists, ignore
+          }
+
           // Normalize legacy NULL soft-delete flags so indexed `is_deleted = 0`
           // per-contact queries match `COALESCE(is_deleted, 0) = 0` summary totals.
           try {
@@ -352,6 +383,7 @@ export const initLedgerDatabase = () => {
           const sourceOriginKey = String(metadata?.sourceOriginKey || '').trim();
           const syncTag = String(metadata?.syncTag || '').trim();
           const imageUri = String(metadata?.imageUri || '').trim();
+          const parchiiData = String(metadata?.parchiiData || '').trim();
           const allowUpsertByOrigin = metadata?.allowUpsertByOrigin !== false;
           const normalizedEditHistoryJson = (() => {
             const incoming = metadata?.editHistory;
@@ -396,7 +428,7 @@ export const initLedgerDatabase = () => {
               const existingId = Number(existingRows[0]?.id);
                db.execute(
                  `UPDATE ledger_transactions
-                 SET contact_record_id = ?, amount = ?, type = ?, note = ?, source_user_id = ?, transaction_date = ?, sync_tag = COALESCE(?, sync_tag), edit_history = COALESCE(?, edit_history), image_uri = COALESCE(?, image_uri)
+                 SET contact_record_id = ?, amount = ?, type = ?, note = ?, source_user_id = ?, transaction_date = ?, sync_tag = COALESCE(?, sync_tag), edit_history = COALESCE(?, edit_history), image_uri = COALESCE(?, image_uri), parchii_data = COALESCE(?, parchii_data)
                  WHERE id = ?`,
                  [
                    String(contactRecordId),
@@ -408,6 +440,7 @@ export const initLedgerDatabase = () => {
                    syncTag || null,
                    normalizedEditHistoryJson,
                    imageUri || null,
+                   parchiiData || null,
                    existingId,
                  ]
                );
@@ -416,8 +449,8 @@ export const initLedgerDatabase = () => {
           }
 
           const result = db.execute(
-            `INSERT INTO ledger_transactions (contact_record_id, amount, type, note, source_user_id, source_origin_key, sync_tag, image_uri, transaction_date, created_at, edit_history)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO ledger_transactions (contact_record_id, amount, type, note, source_user_id, source_origin_key, sync_tag, image_uri, parchii_data, transaction_date, created_at, edit_history)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               String(contactRecordId),
               numAmount,
@@ -427,6 +460,7 @@ export const initLedgerDatabase = () => {
               sourceOriginKey || null,
               syncTag || null,
               imageUri || null,
+              parchiiData || null,
               transactionTimestamp,
               createdAtTimestamp,
               normalizedEditHistoryJson,
@@ -438,6 +472,28 @@ export const initLedgerDatabase = () => {
         } catch (error) {
           console.error('Failed to create transaction:', error);
           throw error;
+        }
+      };
+
+      // Backfill or assign canonical source_origin_key on an existing local row (only when empty)
+      export const setLedgerTransactionOriginKey = (transactionId, sourceOriginKey) => {
+        const numericId = Number(transactionId);
+        const key = String(sourceOriginKey || '').trim();
+        if (!Number.isFinite(numericId) || numericId <= 0 || !key) {
+          return false;
+        }
+        try {
+          const db = getDB();
+          db.execute(
+            `UPDATE ledger_transactions
+             SET source_origin_key = ?
+             WHERE id = ? AND (source_origin_key IS NULL OR source_origin_key = '')`,
+            [key, numericId]
+          );
+          return true;
+        } catch (error) {
+          console.error('Failed to set ledger transaction origin key:', error);
+          return false;
         }
       };
       
@@ -595,6 +651,130 @@ export const initLedgerDatabase = () => {
         }
       };
 
+      export const updateLedgerTransactionParchiiData = (transactionId, parchiiData) => {
+        const numericId = Number(transactionId);
+        if (!Number.isFinite(numericId) || numericId <= 0) {
+          return {success: false};
+        }
+        try {
+          const db = getDB();
+          db.execute(
+            'UPDATE ledger_transactions SET parchii_data = ? WHERE id = ? AND COALESCE(is_deleted, 0) = 0',
+            [String(parchiiData || ''), numericId],
+          );
+          return {success: true};
+        } catch (error) {
+          console.warn('Failed to update ledger transaction parchii_data:', error);
+          return {success: false};
+        }
+      };
+
+      export const findLedgerTransactionIdBySlip = ({
+        contactRecordId = '',
+        sourceUserId = '',
+        remoteTxnId = null,
+        messageId = '',
+      } = {}) => {
+        try {
+          const db = getDB();
+          const cleanSource = String(sourceUserId || '').trim();
+          const cleanRemoteId =
+            remoteTxnId !== null && remoteTxnId !== undefined
+              ? String(remoteTxnId).trim()
+              : '';
+          if (cleanSource && cleanRemoteId) {
+            const originKey = `${cleanSource}:${cleanRemoteId}`;
+            const byOrigin =
+              db.execute(
+                `SELECT id FROM ledger_transactions
+                 WHERE source_origin_key = ? AND COALESCE(is_deleted, 0) = 0
+                 LIMIT 1`,
+                [originKey],
+              ).rows?._array || [];
+            if (byOrigin.length > 0 && byOrigin[0]?.id) {
+              return Number(byOrigin[0].id);
+            }
+          }
+          const cleanMsgId = String(messageId || '').trim();
+          if (cleanMsgId) {
+            const cleanContactId = String(contactRecordId || '').trim();
+            const pattern = `%"messageId":"${escapeLikeQuery(cleanMsgId)}"%`;
+            const rows = cleanContactId
+              ? db.execute(
+                  `SELECT id FROM ledger_transactions
+                   WHERE contact_record_id = ? AND parchii_data LIKE ? ESCAPE '\\' AND COALESCE(is_deleted, 0) = 0
+                   LIMIT 1`,
+                  [cleanContactId, pattern],
+                ).rows?._array || []
+              : db.execute(
+                  `SELECT id FROM ledger_transactions
+                   WHERE parchii_data LIKE ? ESCAPE '\\' AND COALESCE(is_deleted, 0) = 0
+                   LIMIT 1`,
+                  [pattern],
+                ).rows?._array || [];
+            if (rows.length > 0 && rows[0]?.id) {
+              return Number(rows[0].id);
+            }
+          }
+          return null;
+        } catch (error) {
+          console.warn('Failed to find ledger transaction by slip:', error);
+          return null;
+        }
+      };
+
+      export const updateLedgerTransactionFromSlip = (
+        transactionId,
+        {amount, type, note = '', parchiiData = ''},
+      ) => {
+        const numericId = Number(transactionId);
+        const numAmount = Number(amount);
+        if (!Number.isFinite(numericId) || numericId <= 0 || !Number.isFinite(numAmount) || numAmount <= 0) {
+          return {success: false};
+        }
+        const resolvedType = type === 'get' ? 'get' : 'paid';
+        const db = getDB();
+        const currentTxn = db.execute(
+          'SELECT amount, edit_count, edit_history FROM ledger_transactions WHERE id = ? AND COALESCE(is_deleted, 0) = 0 LIMIT 1',
+          [numericId],
+        ).rows?._array?.[0] || null;
+        if (!currentTxn) {
+          return {success: false};
+        }
+        const previousHistory = (() => {
+          try {
+            const parsed = JSON.parse(String(currentTxn.edit_history || '[]'));
+            return Array.isArray(parsed) ? parsed : [];
+          } catch {
+            return [];
+          }
+        })();
+        const oldAbs = Math.abs(Number(currentTxn.amount) || 0);
+        const newAbs = Math.abs(numAmount);
+        const nextHistory =
+          oldAbs === newAbs
+            ? previousHistory
+            : previousHistory.length > 0
+              ? [...previousHistory, newAbs]
+              : [oldAbs, newAbs];
+        const nextEditCount = Number(currentTxn.edit_count || 0) + 1;
+        db.execute(
+          `UPDATE ledger_transactions
+           SET amount = ?, type = ?, note = ?, parchii_data = ?, edit_count = ?, edit_history = ?
+           WHERE id = ? AND COALESCE(is_deleted, 0) = 0`,
+          [
+            numAmount,
+            resolvedType,
+            String(note || ''),
+            String(parchiiData || ''),
+            nextEditCount,
+            nextHistory.length > 0 ? JSON.stringify(nextHistory) : null,
+            numericId,
+          ],
+        );
+        return {success: true};
+      };
+
       // Update transaction note by source_origin_key (for incoming sync updates)
       export const updateLedgerTransactionNoteByOriginKey = (sourceOriginKey, nextNote) => {
         const key = String(sourceOriginKey || '').trim();
@@ -625,6 +805,22 @@ export const initLedgerDatabase = () => {
           return {success: true};
         } catch (error) {
           console.error('Failed to delete transaction:', error);
+          throw error;
+        }
+      };
+
+      // Permanently remove an already-deleted entry from the local device only
+      export const hardDeleteTransaction = transactionId => {
+        const numericId = Number(transactionId);
+        if (!Number.isFinite(numericId) || numericId <= 0) {
+          return {success: false};
+        }
+        try {
+          const db = getDB();
+          db.execute('DELETE FROM ledger_transactions WHERE id = ?', [numericId]);
+          return {success: true};
+        } catch (error) {
+          console.error('Failed to hard-delete transaction:', error);
           throw error;
         }
       };
@@ -711,6 +907,8 @@ export const initLedgerDatabase = () => {
           db.execute('DELETE FROM ledger_contacts');
 
           db.execute('DELETE FROM ledger_meta');
+
+          db.execute('DELETE FROM parchii_item_catalog');
 
           console.log('All ledger data cleared successfully.');
       
@@ -1208,4 +1406,95 @@ export const readLedgerRecordIdsWithData = () => {
   const names = new Map(fromNames.map(row => [String(row.id), String(row.name || '')]));
   const ids = new Set([...fromEntries, ...fromNames].map(row => String(row.id || '')).filter(Boolean));
   return Array.from(ids).map(id => ({recordId: id, name: names.get(id) || ''}));
+};
+
+const escapeLikeQuery = value =>
+  String(value || '').replace(/[\\%_]/g, ch => `\\${ch}`);
+
+// Save confirmed Parchii items into personal permanent catalog for fast autocomplete.
+export const upsertParchiiCatalogItems = (items = []) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    return 0;
+  }
+  const database = getDB();
+  const now = Date.now();
+  let savedCount = 0;
+  database.execute('BEGIN IMMEDIATE TRANSACTION');
+  try {
+    for (const item of items) {
+      const displayName = normalizeParchiiItemName(item?.name);
+      const itemKey = normalizeParchiiItemKey(displayName);
+      const price = parseParchiiPrice(item?.price);
+      if (!itemKey || !displayName || price <= 0) {
+        continue;
+      }
+      database.execute(
+        `INSERT INTO parchii_item_catalog (item_key, display_name, last_price, use_count, updated_at)
+         VALUES (?, ?, ?, 1, ?)
+         ON CONFLICT(item_key) DO UPDATE SET
+           display_name = excluded.display_name,
+           last_price = excluded.last_price,
+           use_count = parchii_item_catalog.use_count + 1,
+           updated_at = excluded.updated_at`,
+        [itemKey, displayName, price, now],
+      );
+      savedCount += 1;
+    }
+    database.execute('COMMIT');
+    return savedCount;
+  } catch (error) {
+    database.execute('ROLLBACK');
+    console.warn('Failed to upsert Parchii catalog items:', error);
+    return 0;
+  }
+};
+
+export const searchParchiiCatalogItems = (query = '', limit = 8) => {
+  const safeLimit = Math.max(1, Math.min(20, Math.floor(Number(limit) || 8)));
+  try {
+    const database = getDB();
+    const keyQuery = normalizeParchiiItemKey(query);
+    if (!keyQuery) {
+      return (
+        database.execute(
+          `SELECT item_key, display_name, last_price, use_count, updated_at
+           FROM parchii_item_catalog
+           ORDER BY use_count DESC, updated_at DESC
+           LIMIT ?`,
+          [safeLimit],
+        ).rows?._array || []
+      );
+    }
+    const escaped = escapeLikeQuery(keyQuery);
+    const prefixPattern = `${escaped}%`;
+    const containsPattern = `%${escaped}%`;
+    return (
+      database.execute(
+        `SELECT item_key, display_name, last_price, use_count, updated_at
+         FROM parchii_item_catalog
+         WHERE item_key LIKE ? ESCAPE '\\'
+         ORDER BY
+           CASE WHEN item_key LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
+           use_count DESC,
+           updated_at DESC
+         LIMIT ?`,
+        [containsPattern, prefixPattern, safeLimit],
+      ).rows?._array || []
+    );
+  } catch (error) {
+    console.warn('Failed to search Parchii catalog items:', error);
+    return [];
+  }
+};
+
+export const deleteParchiiCatalogItem = itemKey => {
+  const normalized = normalizeParchiiItemKey(itemKey);
+  if (!normalized) {
+    return;
+  }
+  try {
+    getDB().execute('DELETE FROM parchii_item_catalog WHERE item_key = ?', [normalized]);
+  } catch (error) {
+    console.warn('Failed to delete Parchii catalog item:', error);
+  }
 };

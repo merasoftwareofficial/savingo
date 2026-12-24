@@ -1,7 +1,8 @@
 import React from 'react';
-import {View, StyleSheet, Modal} from 'react-native';
+import {View, StyleSheet} from 'react-native';
 import Toast from './Toast';
 import {useToast} from '../hooks/useToast';
+import AppModal from './ui/AppModal';
 
 const ToastContainer = () => {
   const {toasts, dismissToast} = useToast();
@@ -11,7 +12,7 @@ const ToastContainer = () => {
   }
 
   return (
-    <Modal transparent animationType="none" visible>
+    <AppModal visible>
       <View style={styles.container} pointerEvents="box-none">
         {toasts.map(toast => (
           <Toast
@@ -23,7 +24,7 @@ const ToastContainer = () => {
           />
         ))}
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

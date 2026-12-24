@@ -9,8 +9,14 @@ import {
   Vibration,
   useWindowDimensions,
 } from 'react-native';
-import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
-import {useIsFocused} from '@react-navigation/native';
+import {
+  createNavigatorFactory,
+  TabActions,
+  TabRouter,
+  useIsFocused,
+  useNavigationBuilder,
+} from '@react-navigation/native';
+import {BottomTabBar} from '@react-navigation/bottom-tabs';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -41,15 +47,17 @@ import {getNotificationPermissionSnapshot} from '../services/chatNotificationV2S
 import notifee from '@notifee/react-native';
 import WelcomePopup from '../components/WelcomePopup';
 import IntroSlides from '../components/IntroSlides';
-import TabSwipeSurface from '../components/TabSwipeSurface';
+import SupportNotePopup from '../components/SupportNotePopup';
+import {TabPager} from '../components/TabSwipeSurface';
 import TabSwipeHint from '../components/TabSwipeHint';
-import {getSwipeDestination, getTabSwipeHintKey} from '../utils/tabSwipe';
+import {getTabSwipeHintKey} from '../utils/tabSwipe';
 import {
   WELCOME_KIND_DEV_NOTE,
   WELCOME_KIND_INTRO,
   initWelcomePopup,
   markDevNoteShown,
   markIntroSeen,
+  markSupportNoteSeen,
 } from '../utils/welcomePopupManager';
 import {perfLog, perfNow} from '../utils/perfLogger';
 import {
@@ -59,23 +67,71 @@ import {
 import {ensureLedgerFeatureDatabasesReady} from '../services/dbLifecycleManager';
 import {requiresProfileSetup} from '../utils/profileReadiness';
 
-const Tab = createBottomTabNavigator();
+const InteractiveTabNavigator = ({
+  initialRouteName,
+  backBehavior,
+  screenOptions,
+  insets,
+  pagerEnabled,
+  onSwipeIndex,
+  onSwipeBeyondEnd,
+  children,
+}) => {
+  const {state, descriptors, navigation, NavigationContent} =
+    useNavigationBuilder(TabRouter, {
+      children,
+      initialRouteName,
+      backBehavior,
+      screenOptions,
+    });
 
-const lightSlideStyle = ({current}) => ({
-  sceneStyle: {
-    // Hide inactive scenes at the endpoints without a visible cross-fade.
-    opacity: current.progress.interpolate({
-      inputRange: [-1, -0.999, 0, 0.999, 1],
-      outputRange: [0, 1, 1, 1, 0],
-      extrapolate: 'clamp',
-    }),
-    transform: [{translateX: current.progress.interpolate({
-      inputRange: [-1, 0, 1],
-      outputRange: [-18, 0, 18],
-      extrapolate: 'clamp',
-    })}],
-  },
-});
+  const pagerRoutes = useMemo(
+    () => state.routes.filter(r => r.name !== 'More'),
+    [state.routes],
+  );
+  const activeRouteName = state.routes[state.index]?.name;
+  const pagerIndex = Math.max(
+    0,
+    pagerRoutes.findIndex(r => r.name === activeRouteName),
+  );
+
+  const handleSelectIndex = useCallback(
+    idx => {
+      const target = pagerRoutes[idx];
+      if (!target) return;
+      onSwipeIndex?.(target.name);
+      navigation.dispatch(TabActions.jumpTo(target.name));
+    },
+    [pagerRoutes, onSwipeIndex, navigation],
+  );
+
+  return (
+    <NavigationContent>
+      <View style={{flex: 1}}>
+        <TabPager
+          pageCount={pagerRoutes.length}
+          activeIndex={pagerIndex}
+          enabled={pagerEnabled}
+          onSelectIndex={handleSelectIndex}
+          onSwipeBeyondEnd={onSwipeBeyondEnd}>
+          {pagerRoutes.map(r => (
+            <React.Fragment key={r.key}>
+              {descriptors[r.key].render()}
+            </React.Fragment>
+          ))}
+        </TabPager>
+        <BottomTabBar
+          state={state}
+          descriptors={descriptors}
+          navigation={navigation}
+          insets={insets}
+        />
+      </View>
+    </NavigationContent>
+  );
+};
+
+const Tab = createNavigatorFactory(InteractiveTabNavigator)();
 
 // Icon + label renderers shared by every tab (pill behind the active icon).
 const tabVisuals = (icon, activeIcon, label) => ({
@@ -115,6 +171,8 @@ const MainTabNavigator = ({route, navigation}) => {
   const [welcomePopupVisible, setWelcomePopupVisible] = useState(false);
   // undefined = not decided yet, null = nothing to show this session.
   const [welcomeKind, setWelcomeKind] = useState(undefined);
+  const [supportNotePending, setSupportNotePending] = useState(false);
+  const [supportNoteVisible, setSupportNoteVisible] = useState(false);
   const [introVisible, setIntroVisible] = useState(false);
   const isFocused = useIsFocused();
   const [swipeHintPending, setSwipeHintPending] = useState(false);
@@ -315,6 +373,7 @@ const MainTabNavigator = ({route, navigation}) => {
     let isMounted = true;
     initWelcomePopup().then(result => {
       if (isMounted) {
+        setSupportNotePending(Boolean(result.showSupportNote));
         setWelcomeKind(result.kind);
       }
     });
@@ -330,14 +389,25 @@ const MainTabNavigator = ({route, navigation}) => {
     }
     const showTimer = setTimeout(() => {
       if (welcomeKind === WELCOME_KIND_INTRO) {
-        setIntroVisible(true);
+        if (supportNotePending) {
+          setSupportNoteVisible(true);
+        } else {
+          setIntroVisible(true);
+        }
       } else if (welcomeKind === WELCOME_KIND_DEV_NOTE) {
         markDevNoteShown();
         setWelcomePopupVisible(true);
       }
     }, 400);
     return () => clearTimeout(showTimer);
-  }, [isInitialTabReady, welcomeKind]);
+  }, [isInitialTabReady, welcomeKind, supportNotePending]);
+
+  const handleSupportNoteDone = useCallback(() => {
+    setSupportNoteVisible(false);
+    setSupportNotePending(false);
+    markSupportNoteSeen();
+    setIntroVisible(true);
+  }, []);
 
   const handleIntroDone = useCallback(() => {
     setIntroVisible(false);
@@ -436,12 +506,12 @@ const MainTabNavigator = ({route, navigation}) => {
 
   useEffect(() => {
     if (!isInitialTabReady || !isFocused || !notificationBootstrapDone || welcomeKind !== null ||
-        introVisible || welcomePopupVisible || defaultTabSheetVisible || !swipeHintPending) {
+        supportNoteVisible || introVisible || welcomePopupVisible || defaultTabSheetVisible || !swipeHintPending) {
       return undefined;
     }
     const timer = setTimeout(() => setSwipeHintVisible(true), 1200);
     return () => clearTimeout(timer);
-  }, [isInitialTabReady, isFocused, notificationBootstrapDone, welcomeKind, introVisible,
+  }, [isInitialTabReady, isFocused, notificationBootstrapDone, welcomeKind, supportNoteVisible, introVisible,
     welcomePopupVisible, defaultTabSheetVisible, swipeHintPending]);
 
   const markSwipeTutorialCompleted = useCallback(() => {
@@ -468,25 +538,21 @@ const MainTabNavigator = ({route, navigation}) => {
     return () => clearTimeout(dismissTimer);
   }, [swipeHintVisible, markSwipeTutorialCompleted]);
 
-  const renderSwipeScreen = useCallback(({children, navigation: tabNavigation, route: tabRoute}) => (
-    <TabSwipeSurface
-      enabled={isFocused && !introVisible && !welcomePopupVisible && !defaultTabSheetVisible}
-      onSwipe={dx => {
-        const destination = getSwipeDestination(tabRoute.name, dx);
-        if (!destination) return;
-        markTabPress(destination);
-        if (destination === 'More') {
-          navigation.navigate('MoreNative', {user});
-        } else {
-          tabNavigation.navigate(destination);
-        }
-        if (swipeHintPending) markSwipeTutorialCompleted();
-        setSwipeHintVisible(false);
-      }}>
-      {children}
-    </TabSwipeSurface>
-  ), [isFocused, introVisible, welcomePopupVisible, defaultTabSheetVisible, swipeHintPending,
-    markSwipeTutorialCompleted, markTabPress, navigation, user]);
+  const handleSwipeSelectTab = useCallback(
+    tabName => {
+      markTabPress(tabName);
+      if (swipeHintPending) markSwipeTutorialCompleted();
+      setSwipeHintVisible(false);
+    },
+    [markTabPress, swipeHintPending, markSwipeTutorialCompleted],
+  );
+
+  const handleSwipeBeyondEnd = useCallback(() => {
+    markTabPress('More');
+    if (swipeHintPending) markSwipeTutorialCompleted();
+    setSwipeHintVisible(false);
+    navigation.navigate('MoreNative', {user});
+  }, [markTabPress, swipeHintPending, markSwipeTutorialCompleted, navigation, user]);
 
   const tabBarBackground = useMemo(
     () => () => <View style={styles.tabBarSurface} />,
@@ -508,6 +574,7 @@ const MainTabNavigator = ({route, navigation}) => {
       {showHeader && (
         <Header
           user={user}
+          activeTab={activeTab}
         />
       )}
       {showSetupRibbon ? (
@@ -529,20 +596,18 @@ const MainTabNavigator = ({route, navigation}) => {
       ) : null}
       <Tab.Navigator
         initialRouteName={initialTab}
-        screenLayout={renderSwipeScreen}
+        backBehavior="history"
+        insets={insets}
+        pagerEnabled={isFocused && !supportNoteVisible && !introVisible && !welcomePopupVisible && !defaultTabSheetVisible}
+        onSwipeIndex={handleSwipeSelectTab}
+        onSwipeBeyondEnd={handleSwipeBeyondEnd}
         screenOptions={{
           headerShown: false,
-          detachInactiveScreens: true,
-          freezeOnBlur: true,
-          animation: 'shift',
-          sceneStyleInterpolator: lightSlideStyle,
-          transitionSpec: {animation: 'timing', config: {duration: 120}},
           tabBarActiveTintColor,
           tabBarInactiveTintColor,
           tabBarBackground,
           tabBarStyle: baseTabBarStyle,
-        }}
-        backBehavior="history">
+        }}>
         <Tab.Screen
           name="Dashboard"
           component={DashboardScreen}
@@ -577,13 +642,13 @@ const MainTabNavigator = ({route, navigation}) => {
           options={{
             ...tabVisuals('grid-outline', 'grid', 'More'),
           }}
-          listeners={({navigation}) => ({
+          listeners={({navigation: moreTabNav}) => ({
             tabPress: e => {
               e.preventDefault();
               markTabPress('More');
               markTabFocus('More');
               setShowHeader(true);
-              navigation.getParent()?.navigate('MoreNative', {user});
+              moreTabNav.getParent()?.navigate('MoreNative', {user});
             },
           })}
         />
@@ -619,6 +684,10 @@ const MainTabNavigator = ({route, navigation}) => {
         value={defaultTabPreference}
         onClose={() => setDefaultTabSheetVisible(false)}
         onChanged={setDefaultTabPreference}
+      />
+      <SupportNotePopup
+        visible={supportNoteVisible}
+        onDone={handleSupportNoteDone}
       />
       <IntroSlides visible={introVisible} onDone={handleIntroDone} />
       <WelcomePopup

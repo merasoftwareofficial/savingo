@@ -2,6 +2,7 @@ import {
   createTransaction as createLedgerTransaction,
   getTransactionById as getLedgerTransactionById,
   getTransactionsByContact,
+  setLedgerTransactionOriginKey,
 } from './ledgerDatabase';
 import {getMessages} from './chatDatabase';
 import {buildLedgerCreateEvent, sendLedgerEvent} from './ledgerSyncService';
@@ -90,6 +91,7 @@ export const commitLedgerEntryCommand = async ({
   amountValue,
   noteValue = '',
   imageUri = '',
+  parchiiData = '',
   transactionDate = null,
   resolvedGetMode = 'withdraw',
   contactName = 'Contact',
@@ -117,9 +119,13 @@ export const commitLedgerEntryCommand = async ({
       sourceUserId: sourceUserId || '',
       transactionDate,
       imageUri: String(imageUri || '').trim(),
+      parchiiData: String(parchiiData || '').trim(),
     },
   );
   const localTxnId = createdTxn?.insertId;
+  if (localTxnId && sourceUserId) {
+    setLedgerTransactionOriginKey(localTxnId, `${sourceUserId}:${localTxnId}`);
+  }
   const localTxn = localTxnId ? getLedgerTransactionById(localTxnId) : null;
 
   const transactions = localTxn
@@ -189,6 +195,7 @@ export const commitLedgerEntryCommand = async ({
       amount: amountValue,
       note: noteValue,
       imageUri: localTxn?.image_uri || imageUri || '',
+      parchiiData: localTxn?.parchii_data || parchiiData || '',
       editHistory: parseLedgerEditHistory(localTxn),
       timestamp: localTxn?.transaction_date || Date.now(),
       createdAt: localTxn?.created_at || Date.now(),

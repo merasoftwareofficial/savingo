@@ -1,8 +1,10 @@
 import {useCallback, useMemo, useState} from 'react';
+import {DeviceEventEmitter} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {showAppAlert} from '../context/AppAlertBridge';
 import {cancelComposerSend} from '../services/chatComposerHandoff';
 import {deleteMessagesForEveryone} from '../services/messagingService';
+import {formatParchiiForClipboard} from '../utils/parchiiPayload';
 
 const useLedgerSelectionMode = ({
   timelineForList,
@@ -15,8 +17,12 @@ const useLedgerSelectionMode = ({
   setLoading,
   deleteMessagesHard,
   deleteTransaction,
+  hardDeleteTransaction,
   canDeleteTransaction,
+  canSyncDeleteForEveryone = false,
   syncTransactionMutationEvent,
+  syncSelectedTransactions,
+  contactRecordId,
   conversationId,
   resolvePeerUserId,
   getLatestConversationMessage,
@@ -113,6 +119,62 @@ const useLedgerSelectionMode = ({
 
   const selectedCount = selectedEntries.length;
 
+  const selectableIdsForActiveType = useMemo(() => {
+    if (!selectionType) return [];
+    const ids = [];
+    timelineItems.forEach(item => {
+      if (item?.type !== selectionType) return;
+      const id = getItemId(item);
+      if (id) ids.push(id);
+    });
+    return ids;
+  }, [getItemId, selectionType, timelineItems]);
+
+  const allSelected =
+    selectableIdsForActiveType.length > 0 &&
+    selectedCount === selectableIdsForActiveType.length;
+
+  const handleToggleSelectAll = useCallback(() => {
+    if (!selectionType || selectableIdsForActiveType.length === 0) {
+      return;
+    }
+    if (allSelected) {
+      clearSelectionMode();
+      return;
+    }
+    const nextIds = {};
+    selectableIdsForActiveType.forEach(id => {
+      nextIds[id] = true;
+    });
+    setSelectionState({type: selectionType, ids: nextIds});
+  }, [allSelected, clearSelectionMode, selectableIdsForActiveType, selectionType]);
+
+  const handleSyncSelected = useCallback(async () => {
+    if (selectionType !== 'transaction') {
+      return;
+    }
+    if (selectedEntries.length === 0) {
+      showToast('Nothing selected', 'error');
+      return;
+    }
+    if (typeof syncSelectedTransactions !== 'function') {
+      return;
+    }
+    const ordered = [...selectedEntries].sort(
+      (a, b) => Number(a?.transaction_date || 0) - Number(b?.transaction_date || 0),
+    );
+    const result = await syncSelectedTransactions(ordered);
+    if (result?.completed !== false) {
+      clearSelectionMode();
+    }
+  }, [
+    clearSelectionMode,
+    selectedEntries,
+    selectionType,
+    showToast,
+    syncSelectedTransactions,
+  ]);
+
   const handleCopySelected = useCallback(() => {
     if (selectedEntries.length === 0) {
       showToast('Nothing selected', 'error');
@@ -147,12 +209,15 @@ const useLedgerSelectionMode = ({
         const senderName = isSent ? 'You' : getContactFirstName();
         const timeLabel = formatTimeLabel(message?.timestamp);
         const textValue =
-          String(message?.message_text || '').trim() ||
-          (message?.message_type === 'voice'
-            ? '[Voice message]'
-            : message?.message_type === 'image'
-              ? '[Photo]'
-              : '');
+          message?.message_type === 'parchii'
+            ? (formatParchiiForClipboard(message?.transaction_request_data, formatCurrency) ||
+                String(message?.message_text || '').trim())
+            : String(message?.message_text || '').trim() ||
+              (message?.message_type === 'voice'
+                ? '[Voice message]'
+                : message?.message_type === 'image'
+                  ? '[Photo]'
+                  : '');
         return `${senderName} • ${timeLabel}\n${textValue}`;
       })
       .join('\n\n');
@@ -309,44 +374,94 @@ const useLedgerSelectionMode = ({
     }
 
     if (selectionType === 'transaction') {
-      const deletable = selectedEntries.filter(txn =>
+      const candidates = selectedEntries.filter(txn =>
         canDeleteTransaction ? canDeleteTransaction(txn) : true,
       );
-      if (deletable.length === 0) {
+      if (candidates.length === 0) {
         showToast('Selected entries cannot be deleted', 'error');
         return;
       }
+      const liveTxns = candidates.filter(t => Number(t?.is_deleted) !== 1);
+      const alreadyDeletedTxns = candidates.filter(t => Number(t?.is_deleted) === 1);
+
+      const executeBatchTxnDelete = async mode => {
+        try {
+          setLoading(true);
+          if (mode === 'hard_local') {
+            for (const txn of alreadyDeletedTxns) {
+              await hardDeleteTransaction?.(txn.id);
+            }
+          } else {
+            for (const txn of liveTxns) {
+              await deleteTransaction(txn.id);
+              if (mode === 'everyone') {
+                await syncTransactionMutationEvent?.(txn, 'delete');
+              }
+            }
+            if (mode === 'me') {
+              for (const txn of alreadyDeletedTxns) {
+                await hardDeleteTransaction?.(txn.id);
+              }
+            }
+          }
+          await loadData?.({force: true});
+          await loadUnifiedTimeline?.(conversationId || null, {force: true});
+          DeviceEventEmitter.emit('ledger:updated', {contactRecordId});
+          const count = mode === 'hard_local' ? alreadyDeletedTxns.length : liveTxns.length;
+          const label =
+            mode === 'hard_local'
+              ? `${count} deleted entr${count > 1 ? 'ies' : 'y'} removed from phone`
+              : mode === 'everyone'
+                ? `${count} entr${count > 1 ? 'ies' : 'y'} deleted for everyone`
+                : `${count} entr${count > 1 ? 'ies' : 'y'} deleted for you`;
+          showToast(label, 'success');
+          clearSelectionMode();
+        } catch (error) {
+          console.error('Failed to delete selected entries:', error);
+          showToast('Failed to delete selected entries', 'error');
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      if (liveTxns.length === 0 && alreadyDeletedTxns.length > 0) {
+        showAppAlert(
+          'Remove Deleted Entries',
+          `Remove ${alreadyDeletedTxns.length} deleted entr${
+            alreadyDeletedTxns.length > 1 ? 'ies' : 'y'
+          } from your phone? The other user will still keep their copy.`,
+          [
+            {text: 'Cancel', style: 'cancel'},
+            {
+              text: 'Remove from my phone',
+              style: 'destructive',
+              onPress: () => executeBatchTxnDelete('hard_local'),
+            },
+          ],
+        );
+        return;
+      }
+
+      const txnButtons = [{text: 'Cancel', style: 'cancel'}];
+      if (canSyncDeleteForEveryone) {
+        txnButtons.push({
+          text: 'Delete for everyone',
+          style: 'destructive',
+          onPress: () => executeBatchTxnDelete('everyone'),
+        });
+      }
+      txnButtons.push({
+        text: canSyncDeleteForEveryone ? 'Delete for me' : 'Delete',
+        style: 'destructive',
+        onPress: () => executeBatchTxnDelete('me'),
+      });
+
       showAppAlert(
         'Delete Entries',
-        `Delete ${deletable.length} selected entr${deletable.length > 1 ? 'ies' : 'y'}?`,
-        [
-          {text: 'Cancel', style: 'cancel'},
-          {
-            text: 'Delete',
-            style: 'destructive',
-            onPress: async () => {
-              try {
-                setLoading(true);
-                for (const txn of deletable) {
-                  await deleteTransaction(txn.id);
-                  await syncTransactionMutationEvent?.(txn, 'delete');
-                }
-                await loadData?.();
-                await loadUnifiedTimeline?.(conversationId || null, {force: true});
-                showToast(
-                  `${deletable.length} entr${deletable.length > 1 ? 'ies' : 'y'} deleted`,
-                  'success',
-                );
-                clearSelectionMode();
-              } catch (error) {
-                console.error('Failed to delete selected entries:', error);
-                showToast('Failed to delete selected entries', 'error');
-              } finally {
-                setLoading(false);
-              }
-            },
-          },
-        ],
+        canSyncDeleteForEveryone
+          ? `Delete ${liveTxns.length} selected entr${liveTxns.length > 1 ? 'ies' : 'y'}?`
+          : `Delete ${liveTxns.length} selected entr${liveTxns.length > 1 ? 'ies' : 'y'} from your phone?`,
+        txnButtons,
       );
       return;
     }
@@ -398,12 +513,15 @@ const useLedgerSelectionMode = ({
     );
   }, [
     canDeleteTransaction,
+    canSyncDeleteForEveryone,
     clearSelectionMode,
+    contactRecordId,
     conversationId,
     currentUserId,
     deleteTransaction,
     executeDeleteForEveryone,
     executeLocalMessageDelete,
+    hardDeleteTransaction,
     loadData,
     loadUnifiedTimeline,
     selectedEntries,
@@ -419,10 +537,13 @@ const useLedgerSelectionMode = ({
     selectionType,
     selectedIds,
     selectedCount,
+    allSelected,
     clearSelectionMode,
     enterSelectionMode,
     selectRange,
     toggleItemSelection,
+    handleToggleSelectAll,
+    handleSyncSelected,
     handleCopySelected,
     handleDeleteSelected,
   };

@@ -7,13 +7,13 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   ScrollView,
-  Modal,
   FlatList,
   Keyboard,
   Platform,
   Animated,
   Easing,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {auth} from '../config/firebase';
@@ -360,13 +360,13 @@ const ProfileSetupScreen = ({navigation, route}) => {
     };
   }, [applyUserDataToForm, isFromMore, routeUser]);
 
-  // Auto-fill currency and country code when country changes
+  // Auto-fill currency (only when not already chosen) and country code when country changes
   React.useEffect(() => {
     const currency = countryToCurrency[selectedCountry];
     if (currency) {
-      setSelectedCurrency(toSymbolOnlyCurrency(currency, selectedCountry));
-    } else {
-      setSelectedCurrency('');
+      setSelectedCurrency(prev =>
+        prev ? prev : toSymbolOnlyCurrency(currency, selectedCountry),
+      );
     }
 
     // Set country code based on selected country
@@ -672,7 +672,7 @@ const ProfileSetupScreen = ({navigation, route}) => {
       const resolvedCountryCode = getDialCodeByCountry(resolvedCountryForSubmit);
       const fullPhoneNumber = resolvedCountryCode + cleanedPhoneNumber;
       const resolvedCurrencyForSubmit = toSymbolOnlyCurrency(
-        countryToCurrency[resolvedCountryForSubmit] || selectedCurrency,
+        selectedCurrency || countryToCurrency[resolvedCountryForSubmit],
         resolvedCountryForSubmit,
       );
       const occupationValue = getSelectedOccupationValue();
@@ -702,6 +702,7 @@ const ProfileSetupScreen = ({navigation, route}) => {
         mobile: fullPhoneNumber,
         country: resolvedCountryForSubmit,
         currency: resolvedCurrencyForSubmit,
+        currencySymbol: resolvedCurrencyForSubmit,
         gender: storedUser?.gender || null,
         occupation: occupationValue || null,
         setupComplete: true,
@@ -1249,12 +1250,9 @@ const ProfileSetupScreen = ({navigation, route}) => {
       </TouchableOpacity>
 
       {/* Country Picker Modal */}
-      <Modal
+      <AppModal
         visible={showCountryPicker}
-        transparent
         animationType="fade"
-        statusBarTranslucent
-        navigationBarTranslucent
         onRequestClose={() => setShowCountryPicker(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
@@ -1294,14 +1292,11 @@ const ProfileSetupScreen = ({navigation, route}) => {
             />
           </View>
         </View>
-      </Modal>
+      </AppModal>
 
-      <Modal
+      <AppModal
         visible={showOccupationPicker}
-        transparent
         animationType="fade"
-        statusBarTranslucent
-        navigationBarTranslucent
         onRequestClose={() => setShowOccupationPicker(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
@@ -1348,14 +1343,10 @@ const ProfileSetupScreen = ({navigation, route}) => {
             />
           </View>
         </View>
-      </Modal>
+      </AppModal>
 
-      <Modal
+      <AppModal
         visible={showManualOccupationEditor}
-        transparent
-        animationType="none"
-        statusBarTranslucent
-        navigationBarTranslucent
         onShow={() => {
           setTimeout(() => {
             manualOccupationInputRef.current?.focus();
@@ -1416,7 +1407,7 @@ const ProfileSetupScreen = ({navigation, route}) => {
             </View>
           </Animated.View>
         </View>
-      </Modal>
+      </AppModal>
 
       </ScrollView>
     </View>

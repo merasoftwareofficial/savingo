@@ -5,7 +5,6 @@ import {
   StyleSheet,
   FlatList,
   TouchableOpacity,
-  Modal,
   Image,
   TextInput,
   Animated,
@@ -19,6 +18,7 @@ import {
   Easing,
   Share,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {getAuth} from '@react-native-firebase/auth';
 import Icon from 'react-native-vector-icons/Ionicons';
@@ -29,6 +29,7 @@ import TapEffect from '../components/ui/TapEffect';
 import ChatComposer from '../components/ledger/ChatComposer';
 import LedgerMessageBubble from '../components/ledger/LedgerMessageBubble';
 import MediaImagePreviewModal from '../components/ledger/MediaImagePreviewModal';
+import ParchiiModal from '../components/ledger/ParchiiModal';
 import {toAbsoluteMediaPath, toMediaFileUri} from '../services/mediaStorageService';
 import {
   stopVoicePlayback,
@@ -56,13 +57,26 @@ import LedgerSelectionToolbar from '../components/ledger/LedgerSelectionToolbar'
 import {
   updateLedgerTransactionAmount,
   updateLedgerTransactionNote,
+  updateLedgerTransactionFromSlip,
+  updateLedgerTransactionParchiiData,
+  findLedgerTransactionIdBySlip,
   deleteTransaction,
+  hardDeleteTransaction,
   getTransactionById as getLedgerTransactionById,
   getTransactionsByContact,
+  setLedgerTransactionOriginKey,
+  upsertParchiiCatalogItems,
 } from '../services/ledgerDatabase';
+import {
+  buildParchiiSummaryText,
+  formatParchiiAmount,
+  parseParchiiPayload,
+  serializeParchiiPayload,
+} from '../utils/parchiiPayload';
 import {
   getCachedUser,
   getMessageById,
+  updateMessage,
   updateConversation,
   deleteMessagesHard,
   getLatestConversationMessage,
@@ -72,6 +86,7 @@ import {ensureLedgerDetailDatabasesReady} from '../services/dbLifecycleManager';
 import {
   recoverDeliveryInbox,
   sendDeliveryReceipt,
+  sendParchiiAction,
   syncPendingMessagesForConversation,
   subscribeToIncomingMessages,
 } from '../services/messagingService';
@@ -100,15 +115,8 @@ const INVITE_MESSAGE = `Hey! I've been using Savingo to track expenses, manage c
 
 Download: https://play.google.com/store/apps/details?id=com.jasmeet.accountapp`;
 
-const canDeleteTransaction = txn => {
-  if (!txn) {
-    return false;
-  }
-  if (Number(txn.is_deleted) === 1) {
-    return false;
-  }
-  return txn.id !== null && txn.id !== undefined;
-};
+const canDeleteTransaction = txn =>
+  Boolean(txn && txn.id !== null && txn.id !== undefined);
 import {
   buildLedgerCreateEvent,
   buildLedgerUpdateEvent,
@@ -391,6 +399,9 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const [transactions, setTransactions] = useState(initialSnapshot.transactions);
   const [balance, setBalance] = useState(initialSnapshot.balance);
   const [transactionModalVisible, setTransactionModalVisible] = useState(false);
+  const [parchiiModalVisible, setParchiiModalVisible] = useState(false);
+  const [parchiiModalMode, setParchiiModalMode] = useState('create');
+  const [activeSlip, setActiveSlip] = useState(null);
   const [transactionType, setTransactionType] = useState('paid'); // 'paid' or 'get'
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
@@ -404,6 +415,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const [syncingSelectedEntry, setSyncingSelectedEntry] = useState(false);
   const [headerMenuVisible, setHeaderMenuVisible] = useState(false);
   const [syncAllEntriesEnabled, setSyncAllEntriesEnabled] = useState(true);
+  const [selfMirrorEnabled, setSelfMirrorEnabled] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState({x: 0, y: 0, width: 36, height: 36});
 
   // Chat-related states
@@ -577,6 +589,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   const loadDataRef = useRef(null);
   const hydratePersistedConversationTimelineRef = useRef(null);
   const syncTransactionMutationEventRef = useRef(null);
+  const syncSelectedTransactionsRef = useRef(null);
   const scrollToLatestTimerRef = useRef(null);
 
   useEffect(() => () => {
@@ -836,6 +849,12 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   };
 
   const handleHeaderMenuPress = () => {
+    if (!isSelfContact) {
+      const next = !syncAllEntriesEnabled;
+      toggleSyncAllEntries();
+      showToast(next ? 'Entry sync ON' : 'Entry sync OFF', 'success');
+      return;
+    }
     if (menuButtonRef.current?.measureInWindow) {
       menuButtonRef.current.measureInWindow((x, y, width, height) => {
         setMenuAnchor({x, y, width, height});
@@ -884,6 +903,45 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     },
     [getSyncAllEntriesStorageKey],
   );
+
+  const isSelfContact = Boolean(
+    currentUserId && derivePeerUserId(appUser || contact) === currentUserId,
+  );
+
+  const getSelfMirrorStorageKey = useCallback(() => {
+    if (!contact?.recordID) {
+      return null;
+    }
+    return `ledgerSelfMirrorMode:${contact.recordID}`;
+  }, [contact?.recordID]);
+
+  const persistSelfMirror = useCallback(
+    async enabled => {
+      const key = getSelfMirrorStorageKey();
+      if (!key) {
+        return;
+      }
+      try {
+        await AsyncStorage.setItem(key, enabled ? '1' : '0');
+      } catch (error) {
+        console.error('Failed to save self-mirror preference:', error);
+      }
+    },
+    [getSelfMirrorStorageKey],
+  );
+
+  const toggleSelfMirror = useCallback(async () => {
+    const next = !selfMirrorEnabled;
+    setSelfMirrorEnabled(next);
+    await persistSelfMirror(next);
+    if (!next && contact?.recordID) {
+      try {
+        await removeQueuedLedgerEventsForContact(contact.recordID);
+      } catch (error) {
+        console.error('Failed to clear queued self-mirror events:', error);
+      }
+    }
+  }, [selfMirrorEnabled, persistSelfMirror, contact?.recordID]);
 
   const toggleSyncAllEntries = useCallback(async () => {
     const next = !syncAllEntriesEnabled;
@@ -1150,18 +1208,9 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   }, [conversationId, isAppUser]);
 
   useEffect(() => {
-    AvoidSoftInput.setEnabled(true);
+    AvoidSoftInput.setEnabled(false);
     AvoidSoftInput.setShouldMimicIOSBehavior(false);
-    AvoidSoftInput.setShowAnimationDelay(0);
-    AvoidSoftInput.setHideAnimationDelay(0);
-    AvoidSoftInput.setShowAnimationDuration(30);
-    AvoidSoftInput.setHideAnimationDuration(30);
-    AvoidSoftInput.setEasing('linear');
     return () => {
-      AvoidSoftInput.setShowAnimationDelay();
-      AvoidSoftInput.setHideAnimationDelay();
-      AvoidSoftInput.setShowAnimationDuration();
-      AvoidSoftInput.setHideAnimationDuration();
       AvoidSoftInput.setEnabled(false);
     };
   }, []);
@@ -1179,22 +1228,31 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       const key = getSyncAllEntriesStorageKey();
       if (!key) {
         setSyncAllEntriesEnabled(true);
-        return;
-      }
-      try {
-        const stored = await AsyncStorage.getItem(key);
-        if (stored === null) {
+      } else {
+        try {
+          const stored = await AsyncStorage.getItem(key);
+          setSyncAllEntriesEnabled(stored === null ? true : stored !== '0');
+        } catch (error) {
+          console.error('Failed to load sync entries preference:', error);
           setSyncAllEntriesEnabled(true);
-          return;
         }
-        setSyncAllEntriesEnabled(stored !== '0');
-      } catch (error) {
-        console.error('Failed to load sync entries preference:', error);
-        setSyncAllEntriesEnabled(true);
+      }
+
+      const selfMirrorKey = getSelfMirrorStorageKey();
+      if (!selfMirrorKey) {
+        setSelfMirrorEnabled(false);
+      } else {
+        try {
+          const storedMirror = await AsyncStorage.getItem(selfMirrorKey);
+          setSelfMirrorEnabled(storedMirror === '1');
+        } catch (error) {
+          console.error('Failed to load self-mirror preference:', error);
+          setSelfMirrorEnabled(false);
+        }
       }
     };
     loadSyncPreference();
-  }, [getSyncAllEntriesStorageKey]);
+  }, [getSyncAllEntriesStorageKey, getSelfMirrorStorageKey]);
   const loadUnifiedTimeline = async (convId = null, {force = false, forceLatest = false} = {}) => {
     if (!contactRecordId) {
       return;
@@ -1321,6 +1379,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     loadCachedChatIdentity,
     handleSendMessage: chatHandleSendMessage,
     handleSendMediaMessage: chatHandleSendMediaMessage,
+    handleSendParchiiMessage: chatHandleSendParchiiMessage,
     mapContactToAppUser: chatMapContactToAppUser,
     resolvePeerUserIdForSync: chatResolvePeerUserIdForSync,
   } = useLedgerChatController({
@@ -1357,7 +1416,18 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   chatSendHandlerRef.current = chatHandleSendMessage;
   const chatSendMediaHandlerRef = useRef(chatHandleSendMediaMessage);
   chatSendMediaHandlerRef.current = chatHandleSendMediaMessage;
+  const chatSendParchiiHandlerRef = useRef(chatHandleSendParchiiMessage);
+  chatSendParchiiHandlerRef.current = chatHandleSendParchiiMessage;
   const retryChatMessage = useCallback(record => {
+    if (record?.messageType === 'parchii') {
+      return chatSendParchiiHandlerRef.current?.({
+        conversationId: record.conversationId,
+        messageId: record.messageId,
+        summaryText: record.text,
+        parchiiJson: record.transactionRequestData,
+        pressedAt: record.pressedAt,
+      });
+    }
     if (record?.messageType === 'image' || record?.messageType === 'voice') {
       return chatSendMediaHandlerRef.current?.({
         conversationId: record.conversationId,
@@ -1515,7 +1585,8 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     contactRecordId,
     currentUserId,
     getContactName: () => getContactName(),
-    getSyncAllEntriesEnabled: () => syncAllEntriesEnabled,
+    getSyncAllEntriesEnabled: () =>
+      syncAllEntriesEnabled && (!isSelfContact || selfMirrorEnabled),
     parseEntryDateToTimestamp: value => parseEntryDateToTimestamp(value),
     parseLedgerEditHistory: txn => parseLedgerEditHistory(txn),
     resolvePeerUserIdForSync: () => chatResolvePeerUserIdForSync(),
@@ -1595,10 +1666,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     selectionType,
     selectedIds,
     selectedCount,
+    allSelected,
     clearSelectionMode,
     enterSelectionMode,
     selectRange,
     toggleItemSelection,
+    handleToggleSelectAll,
+    handleSyncSelected,
     handleCopySelected,
     handleDeleteSelected,
   } = useLedgerSelectionMode({
@@ -1613,13 +1687,22 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     setLoading,
     deleteMessagesHard,
     deleteTransaction,
+    hardDeleteTransaction,
     canDeleteTransaction,
+    canSyncDeleteForEveryone: Boolean(
+      syncAllEntriesEnabled &&
+        (!isSelfContact || selfMirrorEnabled) &&
+        isAppUser === true &&
+        isInstalledAppUser(appUser),
+    ),
     syncTransactionMutationEvent: (txn, op) => syncTransactionMutationEventRef.current?.(txn, op),
+    syncSelectedTransactions: txns => syncSelectedTransactionsRef.current?.(txns),
+    contactRecordId,
     conversationId,
     resolvePeerUserId: () => chatResolvePeerUserIdForSync(),
     getLatestConversationMessage,
     updateConversation,
-    loadData: () => loadDataRef.current?.(),
+    loadData: opts => loadDataRef.current?.(opts),
     loadUnifiedTimeline,
   });
 
@@ -1658,9 +1741,55 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
 
   const timelineForList = useMemo(() => {
     const rawItems = unifiedTimeline || [];
-    const items = selectionType
-      ? rawItems.filter(item => item?.type === selectionType)
-      : rawItems;
+    let items = rawItems;
+    if (selectionType) {
+      items = rawItems.filter(item => item?.type === selectionType);
+    } else {
+      const txnSlipMessageIds = new Set();
+      const txnIdsWithSlip = new Set();
+      for (let i = 0; i < rawItems.length; i += 1) {
+        const entry = rawItems[i];
+        if (
+          entry?.type === 'transaction' &&
+          Number(entry.data?.is_deleted) !== 1 &&
+          entry.data?.parchii_data
+        ) {
+          const parsedTxnSlip = parseParchiiPayload(entry.data.parchii_data);
+          if (parsedTxnSlip) {
+            const msgId = String(parsedTxnSlip.messageId || '').trim();
+            if (msgId) {
+              txnSlipMessageIds.add(msgId);
+            }
+            const txnId = String(entry.data?.id || '').trim();
+            if (txnId) {
+              txnIdsWithSlip.add(txnId);
+            }
+          }
+        }
+      }
+      if (txnSlipMessageIds.size > 0 || txnIdsWithSlip.size > 0) {
+        items = rawItems.filter(entry => {
+          if (entry?.type !== 'message' || entry.data?.message_type !== 'parchii') {
+            return true;
+          }
+          const msgId = String(entry.data?.message_id || '').trim();
+          if (msgId && txnSlipMessageIds.has(msgId)) {
+            return false;
+          }
+          const parsedMsgSlip = parseParchiiPayload(entry.data?.transaction_request_data);
+          const senderId = String(entry.data?.sender_id || '').trim();
+          const isOwnMsg = !currentUserId || !senderId || senderId === currentUserId;
+          if (
+            isOwnMsg &&
+            parsedMsgSlip?.ledgerTxnId &&
+            txnIdsWithSlip.has(String(parsedMsgSlip.ledgerTxnId))
+          ) {
+            return false;
+          }
+          return true;
+        });
+      }
+    }
     return items.map((item, index) => {
       const currentTs = getTimelineItemTimestamp(item);
       const nextItem = items[index + 1];
@@ -1679,7 +1808,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       const timelineSpacing = isOldestItem ? 'none' : isGroupedWithPrev ? 'grouped' : 'spaced';
       return {...item, showDate, timelineSpacing};
     });
-  }, [selectionType, unifiedTimeline]);
+  }, [currentUserId, selectionType, unifiedTimeline]);
 
   useEffect(() => {
     const backSub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -1767,19 +1896,19 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     hydrateTimelineFromCache,
   ]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async ({force = false} = {}) => {
     if (!contactRecordId) {
       return;
     }
     const now = Date.now();
-    if (dataLoadInFlightRef.current) {
+    if (!force && dataLoadInFlightRef.current) {
       perfLog('loadData:skip-in-flight', {
         contactId: String(contact?.recordID || ''),
       });
       blinkLog('loadData-skip', {reason: 'in-flight', contactId: contactRecordId});
       return;
     }
-    if (now - lastDataLoadAtRef.current < 200) {
+    if (!force && now - lastDataLoadAtRef.current < 200) {
       perfLog('loadData:skip-cooldown', {
         contactId: String(contact?.recordID || ''),
         sinceMs: now - lastDataLoadAtRef.current,
@@ -2066,6 +2195,328 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     }
   };
 
+  const openCreateSlipModal = useCallback(() => {
+    setParchiiModalMode('create');
+    setActiveSlip(null);
+    setParchiiModalVisible(true);
+  }, []);
+
+  const handleChatSlipPress = useCallback(
+    slipInfo => {
+      const parsed = parseParchiiPayload(slipInfo?.transactionRequestData);
+      if (!parsed) {
+        return;
+      }
+      const messageId = String(slipInfo?.messageId || parsed.messageId || '').trim();
+      const isSender = slipInfo?.isSent === true;
+      const localLedgerTxnId = isSender
+        ? (parsed.ledgerTxnId ??
+          findLedgerTransactionIdBySlip({
+            contactRecordId,
+            messageId,
+          }))
+        : findLedgerTransactionIdBySlip({
+            contactRecordId,
+            sourceUserId: appUser?.firebaseUid || appUser?.userId || '',
+            remoteTxnId: parsed.ledgerTxnId,
+            messageId,
+          });
+      setParchiiModalMode('view');
+      setActiveSlip({
+        messageId,
+        ledgerTxnId: localLedgerTxnId,
+        isSender,
+        payload: parsed,
+        timestamp: Number(slipInfo?.timestamp || parsed.createdAt || 0),
+      });
+      setParchiiModalVisible(true);
+    },
+    [appUser?.firebaseUid, appUser?.userId, contactRecordId],
+  );
+
+  const handleConfirmParchii = async ({
+    entryType,
+    title = '',
+    items = [],
+    totalAmount = 0,
+  }) => {
+    const cleanItems = Array.isArray(items) ? items : [];
+    const safeTotal = Number(totalAmount) || 0;
+    if (cleanItems.length === 0 || safeTotal <= 0) {
+      showToast('Add at least one valid item and price', 'error');
+      return;
+    }
+    const now = Date.now();
+    const resolvedType = entryType === 'paid' ? 'paid' : 'get';
+    const itemCountLabel = `${cleanItems.length} ${cleanItems.length === 1 ? 'item' : 'items'}`;
+    const noteText = title
+      ? `Slip: ${title} (${itemCountLabel})`
+      : `Slip (${itemCountLabel})`;
+    const canSendChatParchii = Boolean(
+      isAppUser === true &&
+        conversationId &&
+        appUser &&
+        isInstalledAppUser(appUser),
+    );
+    const plannedMessageId = canSendChatParchii
+      ? `msg_${now}_${Math.random().toString(36).substr(2, 9)}`
+      : '';
+    const baseParchiiJson = serializeParchiiPayload({
+      entryType: resolvedType,
+      title,
+      items: cleanItems,
+      messageId: plannedMessageId,
+      createdAt: now,
+    });
+
+    setLoading(true);
+    try {
+      const {committed, createdTxn} = await ledgerSubmitTransaction({
+        overrides: {
+          transactionType: resolvedType,
+          amount: safeTotal,
+          note: noteText,
+          parchiiData: baseParchiiJson,
+          transactionDate: now,
+        },
+      });
+      if (!committed) {
+        throw new Error('parchii_ledger_commit_not_confirmed');
+      }
+
+      upsertParchiiCatalogItems(cleanItems);
+
+      const finalParchiiJson = serializeParchiiPayload({
+        entryType: resolvedType,
+        title,
+        items: cleanItems,
+        ledgerTxnId: createdTxn?.insertId || null,
+        messageId: plannedMessageId,
+        createdAt: now,
+      });
+      if (createdTxn?.insertId) {
+        updateLedgerTransactionParchiiData(createdTxn.insertId, finalParchiiJson);
+      }
+
+      if (canSendChatParchii) {
+        const summaryText = buildParchiiSummaryText(
+          finalParchiiJson,
+          currencySymbol,
+        );
+        await chatHandleSendParchiiMessage({
+          conversationId,
+          messageId: plannedMessageId,
+          summaryText,
+          parchiiJson: finalParchiiJson,
+          pressedAt: now,
+        });
+      }
+
+      setParchiiModalVisible(false);
+      setActiveSlip(null);
+      setLoading(false);
+      showToast(
+        canSendChatParchii
+          ? `Slip (${resolvedType === 'paid' ? 'Paid' : 'Get'}) recorded & sent`
+          : `Slip (${resolvedType === 'paid' ? 'Paid' : 'Get'}) recorded`,
+        'success',
+      );
+      queueLedgerStateRefresh(
+        resolvedType === 'paid' ? 'parchii-paid-submit' : 'parchii-get-submit',
+      );
+      scrollToLatest('parchii-submit');
+    } catch (error) {
+      console.error('Failed to submit Slip:', error);
+      setLoading(false);
+      showToast('Failed to save Slip', 'error');
+    }
+  };
+
+  const handleUpdateSlip = async ({
+    initialSlip,
+    entryType,
+    title = '',
+    items = [],
+    totalAmount = 0,
+  }) => {
+    const cleanItems = Array.isArray(items) ? items : [];
+    const safeTotal = Number(totalAmount) || 0;
+    if (!initialSlip || cleanItems.length === 0 || safeTotal <= 0) {
+      showToast('Add at least one valid item and price', 'error');
+      return;
+    }
+    const now = Date.now();
+    const resolvedType = entryType === 'paid' ? 'paid' : 'get';
+    const itemCountLabel = `${cleanItems.length} ${cleanItems.length === 1 ? 'item' : 'items'}`;
+    const noteText = title
+      ? `Slip: ${title} (${itemCountLabel})`
+      : `Slip (${itemCountLabel})`;
+
+    const targetMessageId = String(
+      initialSlip.messageId || initialSlip.payload?.messageId || '',
+    ).trim();
+    const targetTxnId =
+      initialSlip.ledgerTxnId ?? initialSlip.payload?.ledgerTxnId ?? null;
+
+    const updatedJson = serializeParchiiPayload({
+      entryType: resolvedType,
+      title,
+      items: cleanItems,
+      ledgerTxnId: targetTxnId,
+      messageId: targetMessageId,
+      confirmedByReceiver: initialSlip.payload?.confirmedByReceiver === true,
+      confirmedAt: initialSlip.payload?.confirmedAt || 0,
+      editedAt: now,
+      createdAt: initialSlip.payload?.createdAt || initialSlip.timestamp || now,
+    });
+    const summaryText = buildParchiiSummaryText(updatedJson, currencySymbol);
+
+    setLoading(true);
+    try {
+      let updatedSlipTxn = null;
+      if (targetTxnId) {
+        const res = updateLedgerTransactionFromSlip(targetTxnId, {
+          amount: safeTotal,
+          type: resolvedType,
+          note: noteText,
+          parchiiData: updatedJson,
+        });
+        if (res?.success) {
+          updatedSlipTxn = getLedgerTransactionById(targetTxnId);
+        }
+      }
+
+      upsertParchiiCatalogItems(cleanItems);
+
+      if (targetMessageId) {
+        const existingMsg = getMessageById(targetMessageId);
+        if (existingMsg) {
+          updateMessage(targetMessageId, {
+            messageText: summaryText,
+            transactionRequestData: updatedJson,
+          });
+          const latestMessage = conversationId
+            ? getLatestConversationMessage(conversationId)
+            : null;
+          if (latestMessage?.message_id === targetMessageId && conversationId) {
+            updateConversation(conversationId, {
+              lastMessageText: summaryText,
+              lastMessageTimestamp: latestMessage.timestamp,
+            });
+          }
+          const updatedMsg = getMessageById(targetMessageId);
+          if (updatedMsg) {
+            setUnifiedTimeline(prev => upsertChatTimelineMessage(prev, updatedMsg));
+          }
+        }
+      }
+
+      // Refresh local metrics and timeline immediately before network sync.
+      await loadData({force: true});
+      await loadUnifiedTimeline(conversationId || null);
+      DeviceEventEmitter.emit('ledger:updated', {contactRecordId});
+      setParchiiModalVisible(false);
+      setActiveSlip(null);
+      showToast('Slip updated', 'success');
+
+      if (updatedSlipTxn) {
+        await syncTransactionMutationEvent(updatedSlipTxn, 'update');
+      }
+
+      const receiverId = appUser?.firebaseUid || appUser?.userId || '';
+      if (
+        isAppUser === true &&
+        conversationId &&
+        receiverId &&
+        targetMessageId &&
+        isInstalledAppUser(appUser)
+      ) {
+        await sendParchiiAction({
+          conversationId,
+          receiverId,
+          targetMessageId,
+          action: 'edit',
+          messageText: summaryText,
+          transactionRequestData: updatedJson,
+        });
+      }
+    } catch (error) {
+      console.error('Failed to update Slip:', error);
+      showToast('Failed to update Slip', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleReceiverConfirmSlip = async slipInfo => {
+    const targetMessageId = String(
+      slipInfo?.messageId || slipInfo?.payload?.messageId || '',
+    ).trim();
+    const payload = slipInfo?.payload;
+    if (!payload) {
+      return;
+    }
+    const confirmedAt = Date.now();
+    const updatedJson = serializeParchiiPayload({
+      ...payload,
+      ...(targetMessageId ? {messageId: targetMessageId} : {}),
+      confirmedByReceiver: true,
+      confirmedAt,
+    });
+
+    try {
+      if (targetMessageId) {
+        const existingMsg = getMessageById(targetMessageId);
+        if (existingMsg) {
+          updateMessage(targetMessageId, {
+            transactionRequestData: updatedJson,
+          });
+          const updatedMsg = getMessageById(targetMessageId);
+          if (updatedMsg) {
+            setUnifiedTimeline(prev => upsertChatTimelineMessage(prev, updatedMsg));
+          }
+        }
+      }
+
+      const localTxnId =
+        slipInfo?.ledgerTxnId ??
+        findLedgerTransactionIdBySlip({
+          contactRecordId,
+          sourceUserId: appUser?.firebaseUid || appUser?.userId || '',
+          remoteTxnId: payload?.ledgerTxnId,
+          messageId: targetMessageId,
+        });
+      if (localTxnId) {
+        updateLedgerTransactionParchiiData(localTxnId, updatedJson);
+        await loadData();
+      }
+
+      const senderPeerId = appUser?.firebaseUid || appUser?.userId || '';
+      if (
+        isAppUser === true &&
+        conversationId &&
+        senderPeerId &&
+        targetMessageId &&
+        isInstalledAppUser(appUser)
+      ) {
+        await sendParchiiAction({
+          conversationId,
+          receiverId: senderPeerId,
+          targetMessageId,
+          action: 'confirm',
+          confirmedAt,
+        });
+      }
+
+      setParchiiModalVisible(false);
+      setActiveSlip(null);
+      showToast('Slip confirmed', 'success');
+    } catch (error) {
+      console.error('Failed to confirm Slip:', error);
+      showToast('Failed to confirm Slip', 'error');
+    }
+  };
+
   const processAmountEntryResult = async result => {
     if (!result) {
       return;
@@ -2298,7 +2749,11 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     if (Number(txn.is_deleted) === 1) {
       return false;
     }
-    if (!syncAllEntriesEnabled || syncingSelectedEntry) {
+    if (
+      !syncAllEntriesEnabled ||
+      (isSelfContact && !selfMirrorEnabled) ||
+      syncingSelectedEntry
+    ) {
       return false;
     }
     return true;
@@ -2309,16 +2764,40 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     if (!raw) {
       return null;
     }
-    const separatorIndex = raw.indexOf(':');
-    if (separatorIndex <= 0 || separatorIndex >= raw.length - 1) {
+    const normalized = raw.startsWith('mirror:')
+      ? raw.slice('mirror:'.length).trim()
+      : raw;
+    const separatorIndex = normalized.indexOf(':');
+    if (separatorIndex <= 0 || separatorIndex >= normalized.length - 1) {
       return null;
     }
-    const sourceId = raw.slice(0, separatorIndex).trim();
-    const originId = raw.slice(separatorIndex + 1).trim();
+    const sourceId = normalized.slice(0, separatorIndex).trim();
+    const originId = normalized.slice(separatorIndex + 1).trim();
     if (!sourceId || !originId) {
       return null;
     }
     return {sourceId, originId};
+  };
+
+  const buildDeterministicLedgerIdempotencyKey = ({
+    prefix = 'ledger',
+    sourceUserId,
+    canonicalSourceUserId,
+    canonicalOriginTxnId,
+    op = 'create',
+    txn = null,
+  }) => {
+    const amountVal = Math.abs(Number(txn?.amount || 0));
+    const typeVal = txn?.type === 'get' ? 'get' : 'paid';
+    const editCountVal = Number(txn?.edit_count || 0);
+    const noteStr = String(txn?.note || '');
+    const parchiiStr = String(txn?.parchii_data || '');
+    const payload = `${typeVal}|${amountVal}|${editCountVal}|${noteStr}|${parchiiStr}`;
+    let hash = 0;
+    for (let i = 0; i < payload.length; i += 1) {
+      hash = (hash * 31 + payload.charCodeAt(i)) >>> 0;
+    }
+    return `${prefix}:${sourceUserId}:${canonicalSourceUserId}:${canonicalOriginTxnId}:${op}:v${editCountVal}:${hash.toString(36)}`;
   };
 
   const resolveCanonicalOriginForTransaction = async txn => {
@@ -2368,7 +2847,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   };
 
   const openTransactionMenu = txn => {
-    if (!txn || Number(txn.is_deleted) === 1) {
+    if (!txn) {
       return;
     }
     setSelectedTransaction(txn);
@@ -2401,7 +2880,12 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
 
   const syncTransactionMutationEvent = async (txn, op = 'update') => {
     try {
-      if (!syncAllEntriesEnabled || !contact?.recordID || !txn) {
+      if (
+        !syncAllEntriesEnabled ||
+        (isSelfContact && !selfMirrorEnabled) ||
+        !contact?.recordID ||
+        !txn
+      ) {
         return;
       }
       const resolvedSourceUserId = String(
@@ -2417,6 +2901,12 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         !canonicalOrigin?.canonicalOriginTxnId
       ) {
         return;
+      }
+      if (!String(txn?.source_origin_key || '').trim() && txn?.id) {
+        setLedgerTransactionOriginKey(
+          txn.id,
+          `${canonicalOrigin.canonicalSourceUserId}:${canonicalOrigin.canonicalOriginTxnId}`,
+        );
       }
       const encodedOriginTxnId = encodeCanonicalOriginTxnId(
         canonicalOrigin.canonicalSourceUserId,
@@ -2436,15 +2926,21 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         type: txn.type === 'get' ? 'get' : 'paid',
         amount: Math.abs(Number(txn.amount || 0)),
         note: String(txn.note || ''),
+        parchiiData: String(txn.parchii_data || ''),
         editHistory: parseLedgerEditHistory(txn),
         timestamp: Number(txn.transaction_date || Date.now()) || Date.now(),
         createdAt: Number(txn.created_at || 0) || Date.now(),
       });
       await sendLedgerEvent({
         ...syncEvent,
-        idempotencyKey: `ledger-${op}:${resolvedSourceUserId}:${canonicalOrigin.canonicalSourceUserId}:${canonicalOrigin.canonicalOriginTxnId}:${Date.now()}_${Math.random()
-          .toString(36)
-          .slice(2, 8)}`,
+        idempotencyKey: buildDeterministicLedgerIdempotencyKey({
+          prefix: `ledger-${op}`,
+          sourceUserId: resolvedSourceUserId,
+          canonicalSourceUserId: canonicalOrigin.canonicalSourceUserId,
+          canonicalOriginTxnId: canonicalOrigin.canonicalOriginTxnId,
+          op,
+          txn,
+        }),
         syncMode: 'single_entry',
         silentSync: true,
       });
@@ -2473,13 +2969,15 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     try {
       await updateLedgerTransactionAmount(selectedTransaction.id, nextAmount, nextEditCount);
       const updatedTxn = getLedgerTransactionById(selectedTransaction.id) || selectedTransaction;
-      await syncTransactionMutationEvent(updatedTxn, 'update');
 
       setEditAmountVisible(false);
       setEditAmount('');
       setSelectedTransaction(null);
-      await loadData();
+      await loadData({force: true});
       await loadUnifiedTimeline(conversationId || null);
+      DeviceEventEmitter.emit('ledger:updated', {contactRecordId});
+
+      await syncTransactionMutationEvent(updatedTxn, 'update');
     } catch (error) {
       console.error('Failed to update amount:', error);
       themedAlert('Error', 'Failed to update amount. Please try again.');
@@ -2504,12 +3002,14 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         ...selectedTransaction,
         note: nextRemark,
       };
-      await syncTransactionMutationEvent(updatedTxn, 'update');
       setEditRemarkVisible(false);
       setEditRemark('');
       setSelectedTransaction(null);
-      await loadData();
+      await loadData({force: true});
       await loadUnifiedTimeline(conversationId || null);
+      DeviceEventEmitter.emit('ledger:updated', {contactRecordId});
+
+      await syncTransactionMutationEvent(updatedTxn, 'update');
     } catch (error) {
       console.error('Failed to update remark:', error);
       themedAlert('Error', 'Failed to update remark. Please try again.');
@@ -2523,32 +3023,135 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       return;
     }
     const targetTxn = selectedTransaction;
-    themedAlert('Delete Entry', 'Are you sure you want to delete this entry?', [
-      {text: 'Cancel', style: 'cancel'},
-      {
-        text: 'Delete',
+    const isAlreadyDeleted = Number(targetTxn.is_deleted) === 1;
+
+    const executeSingleDelete = async mode => {
+      setLoading(true);
+      try {
+        if (mode === 'hard_local') {
+          await hardDeleteTransaction(targetTxn.id);
+        } else {
+          await deleteTransaction(targetTxn.id);
+        }
+        closeTransactionMenu();
+        await loadData({force: true});
+        await loadUnifiedTimeline(conversationId || null);
+        DeviceEventEmitter.emit('ledger:updated', {contactRecordId});
+
+        if (mode === 'everyone') {
+          await syncTransactionMutationEvent(targetTxn, 'delete');
+        }
+      } catch (error) {
+        console.error('Failed to delete transaction:', error);
+        themedAlert('Error', 'Failed to delete entry.');
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    if (isAlreadyDeleted) {
+      themedAlert(
+        'Remove Deleted Entry',
+        'Remove this deleted entry from your phone? The other user will still keep their copy.',
+        [
+          {text: 'Cancel', style: 'cancel'},
+          {
+            text: 'Remove from my phone',
+            style: 'destructive',
+            onPress: () => executeSingleDelete('hard_local'),
+          },
+        ],
+      );
+      return;
+    }
+
+    const canDeleteForEveryone = Boolean(
+      syncAllEntriesEnabled &&
+        (!isSelfContact || selfMirrorEnabled) &&
+        isAppUser === true &&
+        isInstalledAppUser(appUser),
+    );
+    const buttons = [{text: 'Cancel', style: 'cancel'}];
+    if (canDeleteForEveryone) {
+      buttons.push({
+        text: 'Delete for everyone',
         style: 'destructive',
-        onPress: async () => {
-          setLoading(true);
-          try {
-            await deleteTransaction(targetTxn.id);
-            await syncTransactionMutationEvent(targetTxn, 'delete');
-            closeTransactionMenu();
-            await loadData();
-            await loadUnifiedTimeline(conversationId || null);
-          } catch (error) {
-            console.error('Failed to delete transaction:', error);
-            themedAlert('Error', 'Failed to delete entry.');
-          } finally {
-            setLoading(false);
-          }
-        },
-      },
-    ]);
+        onPress: () => executeSingleDelete('everyone'),
+      });
+    }
+    buttons.push({
+      text: canDeleteForEveryone ? 'Delete for me' : 'Delete',
+      style: 'destructive',
+      onPress: () => executeSingleDelete('me'),
+    });
+
+    themedAlert(
+      'Delete Entry',
+      canDeleteForEveryone
+        ? 'Delete this entry for yourself or for everyone?'
+        : 'Are you sure you want to delete this entry?',
+      buttons,
+    );
   };
 
-  const handleSyncThisEntryWithUser = async () => {
-    const txn = selectedTransaction;
+  const syncSingleTransactionPayload = async (
+    txn,
+    {resolvedSourceUserId, resolvedPeerUserId},
+  ) => {
+    const amountValue = Math.abs(Number(txn?.amount || 0));
+    if (!amountValue) {
+      return {skipped: true, reason: 'invalid_amount'};
+    }
+    const timestamp =
+      Number(txn.transaction_date || txn.created_at || Date.now()) || Date.now();
+    const entryType = txn.type === 'get' ? 'get' : 'paid';
+    const canonicalOrigin = await resolveCanonicalOriginForTransaction(txn);
+    if (!canonicalOrigin?.canonicalSourceUserId || !canonicalOrigin?.canonicalOriginTxnId) {
+      throw new Error('Unable to resolve canonical origin');
+    }
+    // Persist canonical origin key on legacy local rows so future syncs/returns never duplicate.
+    if (!String(txn?.source_origin_key || '').trim() && txn?.id) {
+      setLedgerTransactionOriginKey(
+        txn.id,
+        `${canonicalOrigin.canonicalSourceUserId}:${canonicalOrigin.canonicalOriginTxnId}`,
+      );
+    }
+    const encodedOriginTxnId = encodeCanonicalOriginTxnId(
+      canonicalOrigin.canonicalSourceUserId,
+      canonicalOrigin.canonicalOriginTxnId,
+    );
+    const manualIdempotencyKey = buildDeterministicLedgerIdempotencyKey({
+      prefix: 'ledger-manual',
+      sourceUserId: resolvedSourceUserId,
+      canonicalSourceUserId: canonicalOrigin.canonicalSourceUserId,
+      canonicalOriginTxnId: canonicalOrigin.canonicalOriginTxnId,
+      op: 'create',
+      txn,
+    });
+
+    const eventPayload = {
+      ...buildLedgerCreateEvent({
+        originTxnId: encodedOriginTxnId,
+        sourceUserId: resolvedSourceUserId,
+        peerUserId: resolvedPeerUserId,
+        contactRecordId: contact.recordID,
+        type: entryType,
+        amount: amountValue,
+        note: String(txn.note || ''),
+        parchiiData: String(txn.parchii_data || ''),
+        editHistory: parseLedgerEditHistory(txn),
+        timestamp,
+        createdAt: Number(txn.created_at || 0) || Date.now(),
+      }),
+      idempotencyKey: manualIdempotencyKey,
+      syncMode: 'single_entry',
+      silentSync: true,
+    };
+
+    return sendLedgerEvent(eventPayload, {withResult: true});
+  };
+
+  const syncSpecificTransactionWithUser = async (txn, {closeOptions = false} = {}) => {
     if (!txn) {
       return;
     }
@@ -2558,6 +3161,10 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     }
     if (!syncAllEntriesEnabled) {
       showToast('Turn on sync enteries with user first', 'error');
+      return;
+    }
+    if (isSelfContact && !selfMirrorEnabled) {
+      showToast('Turn on Mirror self entries first', 'error');
       return;
     }
     const amountValue = Math.abs(Number(txn.amount || 0));
@@ -2580,40 +3187,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         throw new Error('Could not resolve contact app user');
       }
 
-      const timestamp =
-        Number(txn.transaction_date || txn.created_at || Date.now()) || Date.now();
-      const entryType = txn.type === 'get' ? 'get' : 'paid';
-      const canonicalOrigin = await resolveCanonicalOriginForTransaction(txn);
-      if (!canonicalOrigin?.canonicalSourceUserId || !canonicalOrigin?.canonicalOriginTxnId) {
-        throw new Error('Unable to resolve canonical origin');
+      const result = await syncSingleTransactionPayload(txn, {
+        resolvedSourceUserId,
+        resolvedPeerUserId,
+      });
+      if (closeOptions) {
+        closeTransactionMenu();
       }
-      const encodedOriginTxnId = encodeCanonicalOriginTxnId(
-        canonicalOrigin.canonicalSourceUserId,
-        canonicalOrigin.canonicalOriginTxnId,
-      );
-      const manualSyncNonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const manualIdempotencyKey = `ledger-manual:${resolvedSourceUserId}:${canonicalOrigin.canonicalSourceUserId}:${canonicalOrigin.canonicalOriginTxnId}:${manualSyncNonce}`;
-
-      const eventPayload = {
-        ...buildLedgerCreateEvent({
-          originTxnId: encodedOriginTxnId,
-          sourceUserId: resolvedSourceUserId,
-          peerUserId: resolvedPeerUserId,
-          contactRecordId: contact.recordID,
-          type: entryType,
-          amount: amountValue,
-          note: String(txn.note || ''),
-          editHistory: parseLedgerEditHistory(txn),
-          timestamp,
-          createdAt: Number(txn.created_at || 0) || Date.now(),
-        }),
-        idempotencyKey: manualIdempotencyKey,
-        syncMode: 'single_entry',
-        silentSync: true,
-      };
-
-      const result = await sendLedgerEvent(eventPayload, {withResult: true});
-      closeTransactionMenu();
 
       if (result?.delivered) {
         showToast('Entry synced with user', 'success');
@@ -2630,6 +3210,113 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     } finally {
       setSyncingSelectedEntry(false);
     }
+  };
+
+  const syncSelectedTransactions = async txns => {
+    const list = Array.isArray(txns)
+      ? txns.filter(t => t && Number(t?.is_deleted) !== 1)
+      : [];
+    if (list.length === 0) {
+      showToast('No active entries selected to sync', 'error');
+      return {completed: false};
+    }
+    if (!contact?.recordID) {
+      showToast('Contact information not found', 'error');
+      return {completed: false};
+    }
+    if (!syncAllEntriesEnabled) {
+      showToast('Turn on sync enteries with user first', 'error');
+      return {completed: false};
+    }
+    if (isSelfContact && !selfMirrorEnabled) {
+      showToast('Turn on Mirror self entries first', 'error');
+      return {completed: false};
+    }
+
+    setSyncingSelectedEntry(true);
+    try {
+      const resolvedSourceUserId = String(
+        currentUserId || (await AsyncStorage.getItem('firebaseUid')) || '',
+      ).trim();
+      if (!resolvedSourceUserId) {
+        throw new Error('Current user not found');
+      }
+      const resolvedPeerUserId = await chatResolvePeerUserIdForSync();
+      if (!resolvedPeerUserId) {
+        throw new Error('Could not resolve contact app user');
+      }
+
+      let deliveredCount = 0;
+      let queuedCount = 0;
+      let failedCount = 0;
+      let cursor = 0;
+      const CONCURRENCY = 3;
+      const workerCount = Math.min(CONCURRENCY, list.length);
+
+      const worker = async () => {
+        while (cursor < list.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = list[idx];
+          try {
+            const res = await syncSingleTransactionPayload(item, {
+              resolvedSourceUserId,
+              resolvedPeerUserId,
+            });
+            if (res?.delivered) {
+              deliveredCount += 1;
+            } else if (res?.queued) {
+              queuedCount += 1;
+            } else if (!res?.skipped) {
+              failedCount += 1;
+            }
+          } catch (err) {
+            console.warn('Batch entry sync failed for id:', item?.id, err);
+            failedCount += 1;
+          }
+        }
+      };
+
+      await Promise.all(Array.from({length: workerCount}, () => worker()));
+
+      if (deliveredCount > 0 && queuedCount === 0 && failedCount === 0) {
+        showToast(
+          `${deliveredCount} entr${deliveredCount > 1 ? 'ies' : 'y'} synced`,
+          'success',
+        );
+      } else if (deliveredCount + queuedCount > 0) {
+        const parts = [];
+        if (deliveredCount > 0) parts.push(`${deliveredCount} synced`);
+        if (queuedCount > 0) parts.push(`${queuedCount} queued`);
+        if (failedCount > 0) parts.push(`${failedCount} failed`);
+        showToast(parts.join(', '), failedCount > 0 ? 'error' : 'success');
+      } else {
+        showToast('Sync not confirmed. Please retry.', 'error');
+      }
+
+      return {completed: true, deliveredCount, queuedCount, failedCount};
+    } catch (error) {
+      console.error('Failed to sync selected entries:', error);
+      showToast('Failed to sync selected entries', 'error');
+      return {completed: false};
+    } finally {
+      setSyncingSelectedEntry(false);
+    }
+  };
+  syncSelectedTransactionsRef.current = syncSelectedTransactions;
+
+  const handleSyncSlipWithUser = async slipInfo => {
+    const localTxnId = slipInfo?.ledgerTxnId ?? null;
+    if (!localTxnId) {
+      showToast('Local slip entry not found', 'error');
+      return;
+    }
+    const targetTxn = getLedgerTransactionById(localTxnId);
+    if (!targetTxn) {
+      showToast('Local slip entry not found', 'error');
+      return;
+    }
+    await syncSpecificTransactionWithUser(targetTxn, {closeOptions: false});
   };
 
   const formatTimeLabel = timestamp => {
@@ -2848,10 +3535,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           imageUri={message.image_uri || ''}
           mediaDurationMs={Number(message.media_duration_ms) || 0}
           isPlayed={Boolean(message.is_played)}
+          transactionRequestData={message.transaction_request_data || ''}
+          currencySymbol={currencySymbol}
           deliveryStatusValue={message.delivery_status}
           onRetry={retryChatMessage}
           onImagePress={handleBubbleImagePress}
           onVoicePlayed={handleVoicePlayed}
+          onSlipPress={handleChatSlipPress}
           ownerId={message.sender_id}
           receiverId={message.receiver_id}
           conversationId={message.conversation_id || conversationId}
@@ -2870,10 +3560,12 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     [
       colors,
       conversationId,
+      currencySymbol,
       getMessageId,
       handleBubbleEnterSelection,
       handleBubbleImagePress,
       handleBubbleToggleSelection,
+      handleChatSlipPress,
       handleVoicePlayed,
       isSelectionMode,
       retryChatMessage,
@@ -2900,16 +3592,18 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     event => {
       handleSoftInputHeightChange(event);
       const nextHeight = Math.max(0, event?.nativeEvent?.softInputHeight || 0);
-      if (nextHeight === 0) {
+      if (nextHeight > 0) {
+        scrollToLatest('softinput-height-change');
+      } else {
         setShouldHideActionButtons(false);
       }
     },
-    [handleSoftInputHeightChange, setShouldHideActionButtons],
+    [handleSoftInputHeightChange, scrollToLatest, setShouldHideActionButtons],
   );
 
   const handleSoftInputShownWithScroll = useCallback(() => {
     handleSoftInputShown();
-    scrollToLatest('softinput-shown-sync', 60);
+    scrollToLatest('softinput-shown-sync');
   }, [handleSoftInputShown, scrollToLatest]);
 
   const handleSendTextWithScroll = useCallback(
@@ -2956,8 +3650,36 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     const hasSyncedTag = String(transaction.sync_tag || '').toLowerCase() === 'synced';
     const hasBackdatedTag = isBackdatedTransaction(transaction);
     const editHistory = parseLedgerEditHistory(transaction);
-    const txnImageFileUri = !isDeleted ? toMediaFileUri(transaction.image_uri) : null;
+    const txnImageFileUri = toMediaFileUri(transaction.image_uri);
     const isTxnImageMissing = Boolean(txnImageFileUri && failedTxnImageIds[txnId]);
+    const linkedSlipPayload = transaction.parchii_data
+      ? parseParchiiPayload(transaction.parchii_data)
+      : null;
+    const handleTxnSinglePress = () => {
+      if (selectionType === 'transaction') {
+        if (txnId) toggleItemSelection('transaction', txnId);
+        return;
+      }
+      if (!isDeleted && linkedSlipPayload) {
+        const linkedMessageId = String(linkedSlipPayload.messageId || '').trim();
+        const isSlipSender =
+          isOwnLedgerTransaction(transaction) ||
+          !String(transaction.source_user_id || '').trim();
+        setParchiiModalMode('view');
+        setActiveSlip({
+          messageId: linkedMessageId,
+          ledgerTxnId: transaction.id,
+          isSender: isSlipSender,
+          payload: linkedSlipPayload,
+          timestamp: Number(
+            transaction.transaction_date || linkedSlipPayload.createdAt || 0,
+          ),
+        });
+        setParchiiModalVisible(true);
+        return;
+      }
+      openTransactionMenu(transaction);
+    };
     const createdOnLabel = hasBackdatedTag
       ? formatDateLabel(transaction.created_at)
       : '';
@@ -2973,30 +3695,11 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         )}
         <TapEffect
           style={[styles.chatRow, isPaid && styles.chatRowDebit]}
-          {...getDeletedTapEffectProps(
-            isDeleted,
-            () => {
-              if (selectionType === 'transaction') {
-                if (txnId) toggleItemSelection('transaction', txnId);
-              } else {
-                openTransactionMenu(transaction);
-              }
-            },
-          )}
+          {...getDeletedTapEffectProps(false, handleTxnSinglePress)}
           onLongPress={
-            !isDeleted && txnId ? () => startDragSelection('transaction', txnId) : undefined
+            txnId ? () => startDragSelection('transaction', txnId) : undefined
           }
-          onPress={
-            !isDeleted
-              ? () => {
-                  if (selectionType === 'transaction') {
-                    if (txnId) toggleItemSelection('transaction', txnId);
-                  } else {
-                    openTransactionMenu(transaction);
-                  }
-                }
-              : undefined
-          }
+          onPress={handleTxnSinglePress}
           delayLongPress={250}>
           <View
             style={[
@@ -3037,43 +3740,11 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                     [styles.chatTime, styles.chatTimeSent],
                     deletedUiStyles.mutedText,
                   )}>
-                  {`${ownerBadgeLabel} • ${formatTimeLabel(transaction.transaction_date)}`}
+                  {`${ownerBadgeLabel} • ${formatTimeLabel(transaction.transaction_date)}${
+                    hasSyncedTag ? ' • synced' : ''
+                  }${hasBackdatedTag ? ' • backdated' : ''}`}
                 </Text>
-                {hasSyncedTag ? (
-                  <View
-                    style={withDeletedStyle(
-                      isDeleted,
-                      [styles.syncedTagBadge],
-                      deletedUiStyles.mutedBadge,
-                    )}>
-                    <Text
-                      style={withDeletedStyle(
-                        isDeleted,
-                        [styles.syncedTagText],
-                        deletedUiStyles.mutedText,
-                      )}>
-                      synced
-                    </Text>
-                  </View>
-                ) : null}
                 {renderDeletedBadge(isDeleted)}
-                {hasBackdatedTag ? (
-                  <View
-                    style={withDeletedStyle(
-                      isDeleted,
-                      [styles.backdatedTagBadge],
-                      deletedUiStyles.mutedBadge,
-                    )}>
-                    <Text
-                      style={withDeletedStyle(
-                        isDeleted,
-                        [styles.backdatedTagText],
-                        deletedUiStyles.mutedText,
-                      )}>
-                      backdated
-                    </Text>
-                  </View>
-                ) : null}
                 {hasBackdatedTag ? (
                   <View style={styles.backdatedMetaWrap}>
                     <Text
@@ -3088,10 +3759,94 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                 ) : null}
               </View>
             </View>
-            {isDeleted ? (
-              renderDeletedNote(isDeleted)
+            {isDeleted ? renderDeletedNote(isDeleted) : null}
+            {linkedSlipPayload ? (
+              <View
+                style={[
+                  styles.txnParchiiBox,
+                  isDeleted && {borderTopColor: 'rgba(15, 23, 42, 0.12)'},
+                ]}>
+                {linkedSlipPayload.title ? (
+                  <Text
+                    style={withDeletedStyle(
+                      isDeleted,
+                      [styles.txnParchiiTitle],
+                      deletedUiStyles.mutedText,
+                    )}>
+                    {linkedSlipPayload.title}
+                  </Text>
+                ) : null}
+                {linkedSlipPayload.items.slice(0, 4).map((parchiiItem, idx) => (
+                  <View key={`${parchiiItem.name}_${idx}`} style={styles.txnParchiiRow}>
+                    <Text
+                      style={withDeletedStyle(
+                        isDeleted,
+                        [styles.txnParchiiItem],
+                        deletedUiStyles.mutedText,
+                      )}
+                      numberOfLines={1}>
+                      {`${idx + 1}. ${parchiiItem.name}`}
+                    </Text>
+                    <Text
+                      style={withDeletedStyle(
+                        isDeleted,
+                        [styles.txnParchiiPrice],
+                        deletedUiStyles.mutedText,
+                      )}>
+                      {`${currencySymbol}${formatParchiiAmount(parchiiItem.price)}`}
+                    </Text>
+                  </View>
+                ))}
+                {linkedSlipPayload.items.length > 4 ? (
+                  <Text
+                    style={withDeletedStyle(
+                      isDeleted,
+                      [styles.txnParchiiMore],
+                      deletedUiStyles.mutedMetaText,
+                    )}>
+                    {`+${linkedSlipPayload.items.length - 4} more items`}
+                  </Text>
+                ) : null}
+              </View>
             ) : transaction.note ? (
-              <Text style={styles.chatRemark}>{transaction.note}</Text>
+              <Text
+                style={withDeletedStyle(
+                  isDeleted,
+                  [styles.chatRemark],
+                  deletedUiStyles.mutedText,
+                )}>
+                {transaction.note}
+              </Text>
+            ) : null}
+            {!isDeleted && linkedSlipPayload ? (
+              <View style={styles.txnSlipHintRow}>
+                <Icon
+                  name={
+                    linkedSlipPayload.confirmedByReceiver
+                      ? 'checkmark-circle'
+                      : 'receipt-outline'
+                  }
+                  size={12}
+                  color={
+                    linkedSlipPayload.confirmedByReceiver
+                      ? '#A7F3D0'
+                      : 'rgba(255,255,255,0.88)'
+                  }
+                />
+                <Text
+                  style={[
+                    styles.txnSlipHintText,
+                    linkedSlipPayload.confirmedByReceiver && {
+                      color: '#A7F3D0',
+                    },
+                  ]}>
+                  {linkedSlipPayload.confirmedByReceiver
+                    ? 'Confirmed • Tap to view'
+                    : isOwnTransaction || !String(transaction.source_user_id || '').trim()
+                      ? 'Tap to view / edit'
+                      : 'Tap to view & confirm'}
+                </Text>
+              </View>
             ) : null}
             {txnImageFileUri ? (
               isTxnImageMissing ? (
@@ -3123,8 +3878,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                 </TouchableOpacity>
               )
             ) : null}
-            {!isDeleted && editHistory.length > 1 ? (
-              <Text style={styles.editHistoryText}>
+            {editHistory.length > 1 ? (
+              <Text
+                style={withDeletedStyle(
+                  isDeleted,
+                  [styles.editHistoryText],
+                  deletedUiStyles.mutedMetaText,
+                )}>
                 {`edited amount: ${editHistory
                   .map(value => formatCurrency(Math.abs(Number(value) || 0)))
                   .join(' -> ')}`}
@@ -3144,8 +3904,10 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
   }, [
     balanceAfterById,
     colors,
+    currencySymbol,
     currentUserId,
     failedTxnImageIds,
+    isAppUser,
     renderChatMessage,
     selectedIds,
     selectionType,
@@ -3176,6 +3938,16 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
     || (!isEmailLike(appUserDisplayName) && appUserDisplayName)
     || '?';
   const headerInitial = (contactNameForInitial.charAt(0) || '?').toUpperCase();
+  const activeSlipTxn =
+    parchiiModalVisible && activeSlip?.ledgerTxnId
+      ? getLedgerTransactionById(activeSlip.ledgerTxnId)
+      : null;
+  const canSyncActiveSlip = Boolean(
+    activeSlipTxn &&
+      Number(activeSlipTxn.is_deleted) !== 1 &&
+      syncAllEntriesEnabled &&
+      (!isSelfContact || selfMirrorEnabled),
+  );
 
   return (
     <View style={styles.container}>
@@ -3192,8 +3964,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           {isSelectionMode ? (
             <LedgerSelectionToolbar
               styles={styles}
+              selectionType={selectionType}
               selectedCount={selectedCount}
+              allSelected={allSelected}
+              syncingSelectedEntry={syncingSelectedEntry}
               onClearSelection={clearSelectionMode}
+              onToggleSelectAll={handleToggleSelectAll}
+              onSyncSelected={handleSyncSelected}
               onCopySelected={handleCopySelected}
               onDeleteSelected={handleDeleteSelected}
             />
@@ -3202,12 +3979,10 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
               styles={styles}
               onBackPress={handleHeaderBackPress}
               onProfilePress={openContactProfileScreen}
-              onMenuPress={handleHeaderMenuPress}
               headerAvatarUri={headerAvatarUri}
               headerInitial={headerInitial}
               contactName={getContactName()}
               headerPhone={headerPhone}
-              menuButtonRef={menuButtonRef}
             />
           )}
         </View>
@@ -3234,6 +4009,13 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         initialScrollAnchorIndex={initialSnapshot.anchorIndex}
         scrollStateRef={scrollStateRef}
         onJumpToLatest={scrollToLatest}
+        showFloatingSlip={!shouldHideActionButtons}
+        onFloatingSlipPress={() => {
+          perfLog('actions:slip-press', {
+            shouldHideActionButtons,
+          });
+          openCreateSlipModal();
+        }}
         renderTimelineItem={renderTimelineItem}
         selectionType={selectionType}
         dragSelectControllerRef={dragSelectControllerRef}
@@ -3327,6 +4109,21 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                 onValueChange={toggleSyncAllEntries}
               />
             </View>
+            {isSelfContact ? (
+              <>
+                <View style={styles.menuDivider} />
+                <View style={styles.menuRow}>
+                  <View style={styles.menuItemLeft}>
+                    <Icon name="repeat-outline" size={22} color={colors.text.primary} />
+                    <Text style={styles.menuRowLabel}>Mirror self entries</Text>
+                  </View>
+                  <ToggleSwitch
+                    value={selfMirrorEnabled}
+                    onValueChange={toggleSelfMirror}
+                  />
+                </View>
+              </>
+            ) : null}
             <View style={styles.menuDivider} />
             <View style={styles.menuStateRow}>
               <Text style={styles.menuStateLabel}>sync mode</Text>
@@ -3337,10 +4134,8 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
       </DropdownPopup>
 
       {/* Entry Options */}
-      <Modal
+      <AppModal
         visible={optionsVisible}
-        transparent
-        animationType="none"
         onRequestClose={closeTransactionMenu}>
         <Animated.View
           style={[styles.optionsOverlay, {opacity: optionsOverlayOpacity}]}
@@ -3353,6 +4148,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
           <Animated.View
             style={[
               styles.optionsContainer,
+              {paddingBottom: Math.max(spacing.md, insets.bottom + spacing.xs)},
               {transform: [{translateY: optionsContentTranslateY}]},
             ]}>
             <View style={styles.optionsHeader}>
@@ -3447,36 +4243,6 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
             <TouchableOpacity
               style={[
                 styles.optionButton,
-                !canSyncTransaction(selectedTransaction) &&
-                  styles.optionButtonDisabled,
-              ]}
-              disabled={!canSyncTransaction(selectedTransaction)}
-              onPress={handleSyncThisEntryWithUser}>
-              <View style={styles.optionItemRow}>
-                <Icon
-                  name="sync-outline"
-                  size={20}
-                  color={
-                    canSyncTransaction(selectedTransaction)
-                      ? colors.primary
-                      : colors.text.light
-                  }
-                />
-                <Text
-                  style={[
-                    styles.optionText,
-                    !canSyncTransaction(selectedTransaction) &&
-                      styles.optionTextDisabled,
-                  ]}>
-                  {syncingSelectedEntry
-                    ? 'Syncing entry...'
-                    : 'sync this entry with user'}
-                </Text>
-              </View>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[
-                styles.optionButton,
                 styles.optionDelete,
                 !canDeleteTransaction(selectedTransaction) &&
                   styles.optionButtonDisabled,
@@ -3501,6 +4267,9 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
                       styles.optionTextDisabled,
                   ]}>
                   Delete Entry
+                  {Number(selectedTransaction?.is_deleted) === 1
+                    ? ' (Remove from my phone)'
+                    : ''}
                 </Text>
               </View>
             </TouchableOpacity>
@@ -3514,7 +4283,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
             </TouchableOpacity>
           </Animated.View>
         </Animated.View>
-      </Modal>
+      </AppModal>
 
       <EditAmountModal
         visible={editAmountVisible}
@@ -3544,11 +4313,26 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
         onClose={handleClosePreviewModal}
       />
 
+      <ParchiiModal
+        visible={parchiiModalVisible}
+        contactName={getContactName()}
+        initialMode={parchiiModalMode}
+        initialSlip={activeSlip}
+        canSyncSlip={canSyncActiveSlip}
+        syncingEntry={syncingSelectedEntry}
+        onClose={() => {
+          setParchiiModalVisible(false);
+          setActiveSlip(null);
+        }}
+        onConfirmParchii={handleConfirmParchii}
+        onUpdateSlip={handleUpdateSlip}
+        onReceiverConfirmSlip={handleReceiverConfirmSlip}
+        onSyncSlip={handleSyncSlipWithUser}
+      />
+
       {/* Transaction Modal */}
-      <Modal
+      <AppModal
         visible={transactionModalVisible}
-        transparent
-        animationType="none"
         onRequestClose={closeTransactionModal}>
         <View style={styles.modalOverlay}>
           <TouchableOpacity
@@ -3561,7 +4345,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
               styles.modalContainer,
               {transform: [{translateY: modalSlideAnim}]},
             ]}>
-            <View style={styles.modalContent}>
+            <View style={[styles.modalContent, {paddingBottom: Math.max(spacing.md, insets.bottom + spacing.xs)}]}>
               <View style={styles.modalHandle} />
               <Text style={styles.modalTitle}>
                 {transactionType === 'paid' ? 'Paid' : 'Get'}
@@ -3610,7 +4394,7 @@ const LedgerContactDetailScreen = ({route, navigation}) => {
             </View>
           </Animated.View>
         </View>
-      </Modal>
+      </AppModal>
 
       </View>
     </View>
@@ -3690,6 +4474,26 @@ const createStyles = (colors, isDark) => StyleSheet.create({
     alignItems: 'flex-start',
     justifyContent: 'center',
     paddingHorizontal: spacing.xs,
+  },
+  backupButton: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: spacing.xs,
+  },
+  backupIconWrapper: {
+    width: 34,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  backupSpinner: {
+    position: 'absolute',
+    width: 26,
+    height: 26,
   },
   menuButton: {
     width: 34,
@@ -4035,6 +4839,52 @@ const createStyles = (colors, isDark) => StyleSheet.create({
     fontSize: fontSize.xs,
     color: colors.text.secondary,
   },
+  txnParchiiBox: {
+    marginTop: 4,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.22)',
+    gap: 2,
+  },
+  txnParchiiTitle: {
+    fontSize: fontSize.small + 1,
+    fontWeight: fontWeight.semibold,
+    color: '#FFFFFF',
+    marginBottom: 2,
+  },
+  txnParchiiRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  txnParchiiItem: {
+    flex: 1,
+    fontSize: fontSize.medium,
+    color: 'rgba(255,255,255,0.95)',
+  },
+  txnParchiiPrice: {
+    fontSize: fontSize.medium,
+    fontWeight: fontWeight.semibold,
+    color: '#FFFFFF',
+  },
+  txnParchiiMore: {
+    fontSize: 11,
+    fontWeight: fontWeight.medium,
+    color: 'rgba(255,255,255,0.85)',
+    marginTop: 2,
+  },
+  txnSlipHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 4,
+  },
+  txnSlipHintText: {
+    fontSize: 11,
+    fontWeight: fontWeight.semibold,
+    color: 'rgba(255,255,255,0.88)',
+  },
   chatInputContainer: {
     flexDirection: 'row',
     alignItems: 'flex-end',
@@ -4117,14 +4967,14 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   modalOverlay: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: 'rgba(0,0,0,0.4)',
+    backgroundColor: colors.overlay,
   },
   modalBackdrop: {
     ...StyleSheet.absoluteFillObject,
   },
   optionsOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: colors.overlay,
     justifyContent: 'flex-end',
   },
   optionsOverlayTouchable: {
@@ -4480,7 +5330,7 @@ const createStyles = (colors, isDark) => StyleSheet.create({
   },
   promptOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: colors.overlay,
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.lg,

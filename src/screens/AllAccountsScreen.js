@@ -5,7 +5,6 @@ import {
   StyleSheet,
   ScrollView,
   TouchableOpacity,
-  Modal,
   ActivityIndicator,
   BackHandler,
   Platform,
@@ -18,6 +17,7 @@ import {
   NativeModules,
   DeviceEventEmitter,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import FaArrowCircleDown from '../components/icons/FaArrowCircleDown';
 import BsCashCoin from '../components/icons/BsCashCoin';
@@ -1566,11 +1566,8 @@ const AllAccountsScreen = ({navigation, route}) => {
       </TouchableOpacity>
 
       {/* Context Menu Modal */}
-      <Modal
+      <AppModal
         visible={contextMenuVisible}
-        transparent
-        animationType="none"
-        statusBarTranslucent
         onRequestClose={closeContextMenu}>
         <Animated.View
           style={[
@@ -1585,6 +1582,7 @@ const AllAccountsScreen = ({navigation, route}) => {
           <Animated.View
             style={[
               styles.contextMenuContainer,
+              {paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.xs)},
               {transform: [{translateY: contentTranslateY}]},
             ]}>
             <View style={styles.contextMenuHeader}>
@@ -1689,7 +1687,7 @@ const AllAccountsScreen = ({navigation, route}) => {
             </TouchableOpacity>
           </Animated.View>
         </Animated.View>
-      </Modal>
+      </AppModal>
 
       {/* Rename Account Modal */}
       <RenameAccountModal

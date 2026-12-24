@@ -81,6 +81,11 @@ const normalizeSessionUser = rawUser => {
   const phoneNumber = resolvePhoneNumber(rawUser);
   const phoneNumberNormalized = resolvePhoneNumberNormalized(rawUser, phoneNumber);
   const country = normalizeText(rawUser?.country);
+  const currencySymbol =
+    normalizeText(rawUser?.currencySymbol) ||
+    normalizeText(rawUser?.currency) ||
+    normalizeText(rawUser?.currency_symbol);
+  const dob = normalizeText(rawUser?.dob);
   const setupComplete = rawUser?.setupComplete === true;
   const photoURL = normalizeText(rawUser?.photoURL || rawUser?.photo_url);
   const appInstallState = normalizeText(rawUser?.appInstallState) || 'installed';
@@ -106,6 +111,8 @@ const normalizeSessionUser = rawUser => {
     phoneNumber,
     phoneNumberNormalized,
     country,
+    currencySymbol,
+    dob,
     setupComplete,
     profileState,
     photoURL,
@@ -116,6 +123,8 @@ const normalizeSessionUser = rawUser => {
     mobile: phoneNumber,
     mobileNormalized: phoneNumberNormalized,
     name: displayName,
+    currency: currencySymbol,
+    currency_symbol: currencySymbol,
   };
 };
 

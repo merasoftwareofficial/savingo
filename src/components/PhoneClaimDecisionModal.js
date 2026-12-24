@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Modal,
   View,
   Text,
   TouchableOpacity,
@@ -9,6 +8,7 @@ import {
 } from 'react-native';
 import {useTheme} from '../context/ThemeContext';
 import {withAlpha} from '../utils/color';
+import AppModal from './ui/AppModal';
 
 const PhoneClaimDecisionModal = ({
   visible,
@@ -24,12 +24,9 @@ const PhoneClaimDecisionModal = ({
   const styles = React.useMemo(() => createStyles(colors), [colors]);
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
       animationType="fade"
-      statusBarTranslucent
-      navigationBarTranslucent
       onRequestClose={() => {}}>
       <View style={styles.overlay}>
         <View style={styles.card}>
@@ -76,7 +73,7 @@ const PhoneClaimDecisionModal = ({
           </TouchableOpacity>
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

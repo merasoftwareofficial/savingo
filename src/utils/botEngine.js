@@ -123,8 +123,8 @@ const KB = [
   {
     keywords: ['phone number', 'mobile number', 'number change', 'contact number', 'registered phone', 'phone badlo', 'number badlo', 'phone number change'],
     answer: {
-      en: 'To update your phone number:\n1. Go to More screen\n2. Tap on your profile section\n3. Find the "Phone Number" field\n4. Enter your new 10-digit phone number\n5. Tap "Save"\n\nMake sure you enter a valid phone number as it\'s used for WhatsApp reminders and support contact.',
-      hi: 'Phone number update karne ke liye:\n1. More screen pe jaayein\n2. Profile section tap karein\n3. "Phone Number" field dhundhen\n4. Naya 10-digit phone number enter karein\n5. "Save" tap karein\n\nValid phone number enter karein kyunki ye WhatsApp reminders aur support ke liye use hota hai.',
+      en: 'To update your phone number:\n1. Go to More screen\n2. Tap on your profile section\n3. Find the "Phone Number" field\n4. Enter your new 10-digit phone number\n5. Tap "Save"\n\nMake sure you enter a valid phone number as it\'s used for account verification and Ledger Talk.',
+      hi: 'Phone number update karne ke liye:\n1. More screen pe jaayein\n2. Profile section tap karein\n3. "Phone Number" field dhundhen\n4. Naya 10-digit phone number enter karein\n5. "Save" tap karein\n\nValid phone number enter karein kyunki ye account verification aur Ledger Talk ke liye use hota hai.',
     },
   },
 
@@ -357,17 +357,17 @@ const KB = [
   {
     keywords: ['report bug', 'bug report', 'issue report', 'problem report', 'something wrong', 'app crash', 'app nahi chal raha', 'error aaya', 'bug hai'],
     answer: {
-      en: 'If you encounter any issues:\n\n1. Go to More screen\n2. Scroll down to "Help & Support"\n3. Choose one of these options:\n   - Chat with us on WhatsApp\n   - Send feedback through the app\n\nProvide details about:\n- What you were doing\n- What went wrong\n- Your device and app version\n\nWe\'ll help you resolve the issue quickly.',
-      hi: 'Koi issue aaye to:\n\n1. More screen pe jaayein\n2. "Help & Support" pe scroll down karein\n3. Ye options choose karein:\n   - WhatsApp pe chat karein\n   - Seedha call karein\n   - App se feedback bhejein\n\nYe details dein:\n- Aap kya kar rahe the\n- Kya galat hua\n- Device aur app version\n\nHum jaldi issue resolve karne mein help karenge.',
+      en: 'If you encounter any issues:\n\n1. Go to More screen\n2. Scroll down to "Help & Support"\n3. Choose one of these options:\n   - Tap Email Support (savingo.official@gmail.com)\n   - Send feedback through the app\n\nProvide details about:\n- What you were doing\n- What went wrong\n- Your device and app version\n\nWe\'ll help you resolve the issue quickly.',
+      hi: 'Koi issue aaye to:\n\n1. More screen pe jaayein\n2. "Help & Support" pe scroll down karein\n3. Ye options choose karein:\n   - Email Support (savingo.official@gmail.com) par mail karein\n   - App se feedback bhejein\n\nYe details dein:\n- Aap kya kar rahe the\n- Kya galat hua\n- Device aur app version\n\nHum jaldi issue resolve karne mein help karenge.',
     },
   },
 
   // ── CONTACT SUPPORT ──
   {
-    keywords: ['contact support', 'support contact', 'help contact', 'whatsapp support', 'call support', 'helpline', 'customer care', 'madad chahiye', 'support chahiye', 'contact karein'],
+    keywords: ['contact support', 'support contact', 'help contact', 'email support', 'call support', 'helpline', 'customer care', 'madad chahiye', 'support chahiye', 'contact karein'],
     answer: {
-      en: 'We\'re here to help! You can reach us in multiple ways:\n\n1. WhatsApp: Go to More > Help & Support > Chat with us\n   - Get instant support\n\n2. In-app feedback: Share your feedback and suggestions\n\nOur support team is available to answer your questions and help you get the most out of Savingo.',
-      hi: 'Hum help karne ke liye hain! Kaafi tarike se reach kar sakte hain:\n\n1. WhatsApp: More > Help & Support > Chat with us\n   - Instant support milega\n\n2. In-app feedback: Feedback aur suggestions share karein\n\nHamaari support team aapke questions answer karne ke liye available hai.',
+      en: 'We\'re here to help! You can reach us in multiple ways:\n\n1. Email Support: Go to More > Help & support > Email Support (savingo.official@gmail.com)\n   - Get dedicated support\n\n2. In-app feedback: Share your feedback and suggestions\n\nOur support team is available to answer your questions and help you get the most out of Savingo.',
+      hi: 'Hum help karne ke liye hain! Kaafi tarike se reach kar sakte hain:\n\n1. Email Support: More > Help & support > Email Support (savingo.official@gmail.com)\n   - Dedicated support milega\n\n2. In-app feedback: Feedback aur suggestions share karein\n\nHamaari support team aapke questions answer karne ke liye available hai.',
     },
   },
 

@@ -1,9 +1,10 @@
 import React, {useMemo} from 'react';
-import {Modal, StyleSheet, Text, TouchableOpacity, View} from 'react-native';
+import {StyleSheet, Text, TouchableOpacity, View} from 'react-native';
 import ImageViewer from 'react-native-image-zoom-viewer';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {fontSize, fontWeight, spacing} from '../../utils/theme';
+import AppModal from '../ui/AppModal';
 
 const renderNoIndicator = () => null;
 
@@ -20,10 +21,8 @@ const MediaImagePreviewModal = ({visible, imageUri, title = 'Bill Photo', onClos
   }
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
-      statusBarTranslucent
       animationType="fade"
       onRequestClose={onClose}>
       <View style={styles.container}>
@@ -47,7 +46,7 @@ const MediaImagePreviewModal = ({visible, imageUri, title = 'Bill Photo', onClos
           </TouchableOpacity>
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

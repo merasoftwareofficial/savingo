@@ -1,8 +1,9 @@
 import React from 'react';
-import {View, Text, Modal, Animated, StyleSheet} from 'react-native';
+import {View, Text, Animated, StyleSheet} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
+import AppModal from './ui/AppModal';
 
 const RING_RADIUS = 30;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -21,7 +22,7 @@ const BackupProgressModal = ({
   const {colors} = useTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   return (
-    <Modal visible={visible} transparent animationType="none" onRequestClose={() => {}}>
+    <AppModal visible={visible} onRequestClose={() => {}}>
       <View style={[styles.overlay, overlayStyle]}>
         <Animated.View
           style={[
@@ -62,7 +63,7 @@ const BackupProgressModal = ({
           <Text style={[styles.subtitle, subtitleStyle]}>{subtitle}</Text>
         </Animated.View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

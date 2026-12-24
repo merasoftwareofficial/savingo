@@ -4,13 +4,13 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Modal,
   ScrollView,
-  SafeAreaView,
 } from 'react-native';
+import {SafeAreaView} from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
+import AppModal from './ui/AppModal';
 
 const TimePicker = ({value, onTimeChange, label}) => {
   const {colors} = useTheme();
@@ -48,8 +48,8 @@ const TimePicker = ({value, onTimeChange, label}) => {
         />
       </TouchableOpacity>
 
-      <Modal visible={modalVisible} transparent animationType="slide">
-        <SafeAreaView style={styles.modalContainer}>
+      <AppModal visible={modalVisible} animationType="slide" onRequestClose={() => setModalVisible(false)}>
+        <SafeAreaView edges={['top', 'bottom']} style={styles.modalContainer}>
           <View style={styles.modalHeader}>
             <TouchableOpacity onPress={() => setModalVisible(false)}>
               <Text style={styles.cancelButton}>Cancel</Text>
@@ -120,7 +120,7 @@ const TimePicker = ({value, onTimeChange, label}) => {
             </View>
           </View>
         </SafeAreaView>
-      </Modal>
+      </AppModal>
     </>
   );
 };

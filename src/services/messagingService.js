@@ -11,7 +11,13 @@ import {
   createTransaction as createLedgerTransaction,
   updateLedgerTransactionNoteByOriginKey,
   deleteTransactionByOriginKey,
+  updateLedgerTransactionParchiiData,
+  findLedgerTransactionIdBySlip,
 } from './ledgerDatabase';
+import {
+  parseParchiiPayload,
+  serializeParchiiPayload,
+} from '../utils/parchiiPayload';
 import {
   CHAT_IMAGES_DIR,
   CHAT_VOICE_DIR,
@@ -36,6 +42,7 @@ import {
   getPendingMessages,
   incrementRetryCount,
   getMessageById,
+  updateMessage,
   getMessagesAwaitingRead,
   deleteMessagesHardForSender,
   recalculateConversationUnreadCount,
@@ -90,6 +97,7 @@ const MAX_PROCESSED_INCOMING_IDS = 500;
 const PROCESSED_LEDGER_EVENTS_KEY = 'processedLedgerEvents:v1';
 const LEDGER_CHAT_CACHE_PREFIX = 'ledgerChatCache:';
 const LEDGER_SYNC_ALL_ENTRIES_PREFIX = 'ledgerSyncAllEntries:';
+const PARCHII_ACTION_QUEUE_KEY = 'parchiiActionQueue:v1';
 const DEVICE_CONTACTS_CACHE_KEY = 'ledgerDeviceContacts';
 const FCM_TOKEN_KEY = 'fcmToken';
 const FCM_TOKEN_LAST_SYNC_KEY = 'fcmTokenLastSync';
@@ -623,7 +631,7 @@ const transmitQueuedMessage = async (messageId, receiverId, payload, ownerUid) =
     headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
     body: JSON.stringify({
       ...payload,
-      mediaId: normalizedMediaType === 'text' ? '' : resolvedMediaId,
+      mediaId: ['image', 'voice'].includes(normalizedMediaType) ? resolvedMediaId : '',
       receiverId,
       senderId: ownerUid,
       messageId,
@@ -1622,6 +1630,19 @@ const handleLedgerEvent = async data => {
     return;
   }
 
+  const currentUid = String(auth().currentUser?.uid || '').trim();
+  const isSelfMirrorEvent = Boolean(currentUid && sourceUserId === currentUid);
+  if (isSelfMirrorEvent) {
+    const selfMirrorRaw = await AsyncStorage.getItem(`ledgerSelfMirrorMode:${contactRecordId}`);
+    if (selfMirrorRaw !== '1') {
+      if (!isOldEntriesSync) {
+        await markLedgerEventProcessed(idempotencyKey);
+      }
+      await ackLedgerDelivery();
+      return;
+    }
+  }
+
   const incomingTimestampRaw = Number(
     data?.timestamp || data?.transactionDate || data?.transaction_date || 0
   );
@@ -1640,6 +1661,10 @@ const handleLedgerEvent = async data => {
   const originTxnKey =
     String(canonicalOrigin?.canonicalOriginTxnId || originTxnId || '').trim();
   const sourceOriginKey = `${originSourceUserId}:${originTxnKey}`;
+  const effectiveSourceOriginKey =
+    isSelfMirrorEvent && !sourceOriginKey.startsWith('mirror:')
+      ? `mirror:${sourceOriginKey}`
+      : sourceOriginKey;
 
   if (op === 'delete') {
     deleteTransactionByOriginKey(sourceOriginKey);
@@ -1662,13 +1687,14 @@ const handleLedgerEvent = async data => {
     }
     createLedgerTransaction(contactRecordId, amount, mirroredType, String(data?.note || ''), {
       sourceUserId: originSourceUserId,
-      sourceOriginKey,
+      sourceOriginKey: effectiveSourceOriginKey,
       transactionDate: incomingTimestamp,
       createdAt: createdAtTimestamp,
       allowUpsertByOrigin: true,
       syncTag: isManualSingleSync ? 'synced' : null,
       editHistory: incomingEditHistory,
       imageUri: incomingLedgerImageUri,
+      parchiiData: String(data?.parchiiData || data?.parchii_data || '').trim(),
     });
   }
   if (!isOldEntriesSync) {
@@ -1750,6 +1776,106 @@ export const handleIncomingMessage = async (remoteMessage) => {
             conversationId,
             reason: 'chat_delete',
           });
+        }
+      }
+      if (eventId) {
+        void sendDeliveryReceipt(senderId, eventId, 'delivered');
+      }
+      return;
+    }
+
+    if (data.type === 'parchii_action') {
+      const conversationId = String(data?.conversationId || data?.conversation_id || '').trim();
+      const senderId = String(data?.senderId || data?.sender_id || '').trim();
+      const targetMessageId = String(data?.targetMessageId || data?.target_message_id || '').trim();
+      const action = String(data?.action || '').trim();
+      const eventId = String(data?.eventId || data?.event_id || '').trim();
+      const receivingUid = auth().currentUser?.uid;
+      if (
+        !conversationId ||
+        !senderId ||
+        !targetMessageId ||
+        !receivingUid ||
+        senderId === receivingUid ||
+        !conversationId.split('_').includes(receivingUid)
+      ) {
+        return;
+      }
+
+      ensureChatDatabaseInitialized();
+      const targetMessage = getMessageById(targetMessageId);
+      if (targetMessage && targetMessage.conversation_id === conversationId) {
+        if (action === 'edit' && targetMessage.sender_id === senderId) {
+          const nextJson = String(
+            data?.transactionRequestData || data?.transaction_request_data || '',
+          ).trim();
+          const parsedEdit = parseParchiiPayload(nextJson);
+          if (parsedEdit) {
+            const nextText = String(data?.messageText || data?.message_text || '').trim();
+            const existingParsed = parseParchiiPayload(targetMessage.transaction_request_data);
+            const mergedJson = serializeParchiiPayload({
+              ...parsedEdit,
+              messageId: targetMessageId,
+              confirmedByReceiver: existingParsed?.confirmedByReceiver === true,
+              confirmedAt: existingParsed?.confirmedAt || 0,
+            });
+            updateMessage(targetMessageId, {
+              ...(nextText ? {messageText: nextText} : {}),
+              transactionRequestData: mergedJson,
+            });
+            const localSyncedTxnId = findLedgerTransactionIdBySlip({
+              sourceUserId: senderId,
+              remoteTxnId: parsedEdit.ledgerTxnId,
+              messageId: targetMessageId,
+            });
+            if (localSyncedTxnId) {
+              updateLedgerTransactionParchiiData(localSyncedTxnId, mergedJson);
+            }
+            const latestMessage = getLatestConversationMessage(conversationId);
+            if (latestMessage?.message_id === targetMessageId && nextText) {
+              updateConversation(conversationId, {
+                lastMessageText: nextText,
+                lastMessageTimestamp: latestMessage.timestamp,
+              });
+            }
+            emitIncomingChatUpdate({
+              type: 'parchii_action',
+              action: 'edit',
+              messageId: targetMessageId,
+              conversationId,
+            });
+            DeviceEventEmitter.emit('ledger:updated', {
+              conversationId,
+              reason: 'parchii_edit',
+            });
+          }
+        } else if (action === 'confirm' && targetMessage.sender_id === receivingUid) {
+          const existingParsed = parseParchiiPayload(targetMessage.transaction_request_data);
+          if (existingParsed) {
+            const confirmedAt = Number(data?.confirmedAt) || Date.now();
+            const updatedJson = serializeParchiiPayload({
+              ...existingParsed,
+              messageId: targetMessageId,
+              confirmedByReceiver: true,
+              confirmedAt,
+            });
+            updateMessage(targetMessageId, {
+              transactionRequestData: updatedJson,
+            });
+            if (existingParsed.ledgerTxnId) {
+              updateLedgerTransactionParchiiData(existingParsed.ledgerTxnId, updatedJson);
+            }
+            emitIncomingChatUpdate({
+              type: 'parchii_action',
+              action: 'confirm',
+              messageId: targetMessageId,
+              conversationId,
+            });
+            DeviceEventEmitter.emit('ledger:updated', {
+              conversationId,
+              reason: 'parchii_confirm',
+            });
+          }
         }
       }
       if (eventId) {
@@ -2197,6 +2323,7 @@ export const setupNetworkListener = () => {
       void processPendingReceipts().catch(error => console.error('Receipt retry failed:', error));
       const {processPendingLedgerEvents} = require('./ledgerSyncService');
       void processPendingLedgerEvents().catch(error => console.error('Ledger retry failed:', error));
+      void processPendingParchiiActions().catch(error => console.error('Parchii retry failed:', error));
     }
   });
 };
@@ -2242,6 +2369,7 @@ export const setupAppStateTokenListener = () => {
       void processPendingReceipts().catch(error => console.error('Receipt retry failed:', error));
       const {processPendingLedgerEvents} = require('./ledgerSyncService');
       void processPendingLedgerEvents().catch(error => console.error('Ledger retry failed:', error));
+      void processPendingParchiiActions().catch(error => console.error('Parchii retry failed:', error));
       await ensureValidFcmToken({
         reason: 'app_active',
         forceRotateIfNeeded: false,
@@ -2311,6 +2439,142 @@ export const deleteMessagesForEveryone = async ({conversationId, receiverId, mes
     throw new Error(body?.message || `Delete for everyone failed (${response.status})`);
   }
   return body;
+};
+
+let parchiiActionQueueLock = Promise.resolve();
+
+const readParchiiActionQueue = async () => {
+  try {
+    const raw = await AsyncStorage.getItem(PARCHII_ACTION_QUEUE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const mutateParchiiActionQueue = operation => {
+  const nextTask = parchiiActionQueueLock.then(async () => {
+    const current = await readParchiiActionQueue();
+    const {next, result} = operation(current);
+    await AsyncStorage.setItem(PARCHII_ACTION_QUEUE_KEY, JSON.stringify(next));
+    return result;
+  });
+  parchiiActionQueueLock = nextTask.catch(() => {});
+  return nextTask;
+};
+
+const transmitParchiiAction = async item => {
+  const uid = auth().currentUser?.uid;
+  if (!uid || uid !== item.senderId) {
+    throw new Error('Session changed');
+  }
+  const token = await getAuthToken(uid);
+  if (!token || auth().currentUser?.uid !== uid) {
+    throw new Error('Auth token unavailable');
+  }
+  const {response, body} = await deliveryFetch(`${API_URL}/messages/parchii-action`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      conversationId: item.conversationId,
+      receiverId: item.receiverId,
+      targetMessageId: item.targetMessageId,
+      action: item.action,
+      messageText: item.messageText || '',
+      transactionRequestData: item.transactionRequestData || '',
+      confirmedAt: item.confirmedAt || 0,
+      eventId: item.eventId,
+    }),
+  });
+  if (!response.ok || body?.success !== true) {
+    const err = new Error(body?.message || `Parchii action failed (${response.status})`);
+    err.status = response.status;
+    throw err;
+  }
+  return body;
+};
+
+export const processPendingParchiiActions = async () => {
+  const uid = auth().currentUser?.uid;
+  if (!uid) {
+    return;
+  }
+  const queue = await readParchiiActionQueue();
+  for (const item of queue) {
+    if (auth().currentUser?.uid !== uid) {
+      break;
+    }
+    if (item.senderId !== uid) {
+      continue;
+    }
+    try {
+      await transmitParchiiAction(item);
+      await mutateParchiiActionQueue(curr => ({
+        next: curr.filter(entry => entry.eventId !== item.eventId),
+        result: true,
+      }));
+    } catch (error) {
+      if (error?.status === 400 || error?.status === 404) {
+        await mutateParchiiActionQueue(curr => ({
+          next: curr.filter(entry => entry.eventId !== item.eventId),
+          result: false,
+        }));
+      }
+    }
+  }
+};
+
+export const sendParchiiAction = async ({
+  conversationId,
+  receiverId,
+  targetMessageId,
+  action,
+  messageText = '',
+  transactionRequestData = '',
+  confirmedAt = 0,
+}) => {
+  const uid = auth().currentUser?.uid;
+  if (!uid || !conversationId || !receiverId || !targetMessageId || !action) {
+    throw new Error('Invalid parchii action parameters');
+  }
+  const eventId = `parchii_${action}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const item = {
+    eventId,
+    senderId: uid,
+    conversationId: String(conversationId),
+    receiverId: String(receiverId),
+    targetMessageId: String(targetMessageId),
+    action: String(action),
+    messageText: String(messageText || ''),
+    transactionRequestData: String(transactionRequestData || ''),
+    confirmedAt: Number(confirmedAt) || Date.now(),
+    createdAt: Date.now(),
+  };
+  await mutateParchiiActionQueue(curr => ({
+    next: [...curr, item],
+    result: item,
+  }));
+  try {
+    const result = await transmitParchiiAction(item);
+    await mutateParchiiActionQueue(curr => ({
+      next: curr.filter(entry => entry.eventId !== item.eventId),
+      result: true,
+    }));
+    return result;
+  } catch (error) {
+    if (error?.status === 400 || error?.status === 404) {
+      await mutateParchiiActionQueue(curr => ({
+        next: curr.filter(entry => entry.eventId !== item.eventId),
+        result: false,
+      }));
+      throw error;
+    }
+    return {success: false, queued: true, eventId};
+  }
 };
 
 export default {

@@ -11,6 +11,8 @@ import {
 import Icon from 'react-native-vector-icons/Ionicons';
 import Reanimated from 'react-native-reanimated';
 import {useTheme} from '../../context/ThemeContext';
+import {hapticTap} from '../../utils/haptics';
+import {fontSize, fontWeight, radius, spacing} from '../../utils/theme';
 import ChatWallpaper from './ChatWallpaper';
 
 const AnimatedFlatList = Reanimated.createAnimatedComponent(FlatList);
@@ -83,6 +85,8 @@ const LedgerConversationTimeline = ({
   initialScrollAnchorIndex = 0,
   scrollStateRef,
   onJumpToLatest,
+  showFloatingSlip = false,
+  onFloatingSlipPress,
   selectionType,
   dragSelectControllerRef,
   onDragSelectRange,
@@ -473,9 +477,14 @@ const LedgerConversationTimeline = ({
     [renderTimelineItem],
   );
 
+  const effectiveBottomSpacer =
+    showFloatingSlip && !selectionType
+      ? Math.max(listKeyboardSpacerHeight, 68)
+      : listKeyboardSpacerHeight;
+
   const listHeaderComponent = useMemo(
-    () => <View style={{height: listKeyboardSpacerHeight}} />,
-    [listKeyboardSpacerHeight],
+    () => <View style={{height: effectiveBottomSpacer}} />,
+    [effectiveBottomSpacer],
   );
 
   const listFooterComponent = useMemo(
@@ -572,6 +581,7 @@ const LedgerConversationTimeline = ({
           activeOpacity={0.85}
           style={[
             localStyles.jumpToLatestBtn,
+            showFloatingSlip && localStyles.jumpToLatestWithSlip,
             {
               backgroundColor: colors.card,
               borderColor: colors.border,
@@ -581,6 +591,26 @@ const LedgerConversationTimeline = ({
           <Icon name="chevron-down" size={20} color={colors.primary} />
         </TouchableOpacity>
       )}
+      {showFloatingSlip && !selectionType && onFloatingSlipPress ? (
+        <TouchableOpacity
+          activeOpacity={0.88}
+          style={[
+            localStyles.floatingSlipBtn,
+            {
+              backgroundColor: colors.primary,
+              shadowColor: colors.shadow || '#000',
+            },
+          ]}
+          onPress={() => {
+            hapticTap();
+            onFloatingSlipPress();
+          }}>
+          <Icon name="receipt-outline" size={18} color={colors.onPrimary} />
+          <Text style={[localStyles.floatingSlipText, {color: colors.onPrimary}]}>
+            Parchii
+          </Text>
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 };
@@ -601,6 +631,29 @@ const localStyles = StyleSheet.create({
     shadowOpacity: 0.14,
     shadowRadius: 6,
     shadowOffset: {width: 0, height: 2},
+  },
+  jumpToLatestWithSlip: {
+    bottom: 68,
+  },
+  floatingSlipBtn: {
+    position: 'absolute',
+    right: 14,
+    bottom: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 44,
+    paddingHorizontal: spacing.md + 2,
+    borderRadius: radius.pill,
+    elevation: 6,
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    shadowOffset: {width: 0, height: 3},
+  },
+  floatingSlipText: {
+    fontSize: fontSize.medium,
+    fontWeight: fontWeight.bold,
   },
 });
 

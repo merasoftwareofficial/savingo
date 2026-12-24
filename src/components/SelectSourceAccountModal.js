@@ -19,10 +19,10 @@ import {
   StyleSheet,
   FlatList,
   TouchableOpacity,
-  Modal,
-  SafeAreaView,
   ActivityIndicator,
 } from 'react-native';
+import {SafeAreaView} from 'react-native-safe-area-context';
+import AppModal from './ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {colors, spacing, fontSize, fontWeight} from '../utils/theme';
 import {useCurrencySymbol} from '../hooks/useCurrencySymbol';
@@ -173,27 +173,26 @@ const SelectSourceAccountModal = ({
 
   if (loading) {
     return (
-      <Modal
+      <AppModal
         visible={visible}
-        transparent
         animationType="fade"
         onRequestClose={onCancel}
       >
-        <View style={[styles.backdrop, {backgroundColor: colors.backdrop}]}>
+        <View style={[styles.backdrop, {backgroundColor: themeColors.overlay}]}>
           <ActivityIndicator size="large" color={themeColors.primary} />
         </View>
-      </Modal>
+      </AppModal>
     );
   }
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
       animationType="slide"
       onRequestClose={onCancel}
     >
       <SafeAreaView
+        edges={['top', 'bottom']}
         style={[
           styles.container,
           {backgroundColor: themeColors.background},
@@ -276,7 +275,7 @@ const SelectSourceAccountModal = ({
           renderEmptyState()
         )}
       </SafeAreaView>
-    </Modal>
+    </AppModal>
   );
 };
 

@@ -11,6 +11,7 @@ import {
   DeviceEventEmitter,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import auth from '@react-native-firebase/auth';
 import {GoogleSignin} from '@react-native-google-signin/google-signin';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
@@ -59,6 +60,20 @@ const FREQUENCY_LABELS = {daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly'};
 const FREQUENCY_PERIOD_LABELS = {daily: 'day', weekly: 'week', monthly: 'month'};
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const RECENT_BACKUPS_CACHE_TTL_MS = 5 * 60 * 1000;
+const BACKUP_SCREEN_CACHE = new Map();
+
+const getCurrentBackupCacheKey = () =>
+  String(auth().currentUser?.uid || '').trim() || 'local';
+
+const readBackupScreenCache = () =>
+  BACKUP_SCREEN_CACHE.get(getCurrentBackupCacheKey()) || null;
+
+const writeBackupScreenCache = patch => {
+  const key = getCurrentBackupCacheKey();
+  const prev = BACKUP_SCREEN_CACHE.get(key) || {};
+  BACKUP_SCREEN_CACHE.set(key, {...prev, ...patch});
+};
 
 const formatBackupInterval = (frequency, timesPerPeriod) => {
   const intervalMs = getBackupIntervalMs(frequency, timesPerPeriod);
@@ -92,31 +107,61 @@ const BackupScreen = ({navigation}) => {
     },
     [showAlert],
   );
-  const [accountEmail, setAccountEmail] = useState('');
-  const [backupEnabled, setBackupEnabled] = useState(true);
-  const [lastBackupAt, setLastBackupAt] = useState('');
-  const [includeReceipts, setIncludeReceipts] = useState(true);
-  const [includeVoiceNotes, setIncludeVoiceNotes] = useState(true);
+  const initialCacheRef = useRef(undefined);
+  if (initialCacheRef.current === undefined) {
+    initialCacheRef.current = readBackupScreenCache();
+  }
+  const initialCache = initialCacheRef.current;
+
+  const [accountEmail, setAccountEmail] = useState(
+    () => initialCache?.accountEmail || '',
+  );
+  const [backupEnabled, setBackupEnabled] = useState(() =>
+    typeof initialCache?.backupEnabled === 'boolean'
+      ? initialCache.backupEnabled
+      : true,
+  );
+  const [lastBackupAt, setLastBackupAt] = useState(
+    () => initialCache?.lastBackupAt || '',
+  );
+  const [includeReceipts, setIncludeReceipts] = useState(() =>
+    typeof initialCache?.includeReceipts === 'boolean'
+      ? initialCache.includeReceipts
+      : true,
+  );
+  const [includeVoiceNotes, setIncludeVoiceNotes] = useState(() =>
+    typeof initialCache?.includeVoiceNotes === 'boolean'
+      ? initialCache.includeVoiceNotes
+      : true,
+  );
   const [busy, setBusy] = useState(false);
   const [progressVisible, setProgressVisible] = useState(false);
   const [progressTitle, setProgressTitle] = useState('Backup in progress');
   const [progressSubtitle, setProgressSubtitle] = useState('Please wait...');
   const [progressPercent, setProgressPercent] = useState(0);
-  const [backupLocked, setBackupLocked] = useState(false);
+  const [backupLocked, setBackupLocked] = useState(() =>
+    Boolean(initialCache?.backupLocked),
+  );
   const [backupVersionCount, setBackupVersionCountState] = useState(
-    DEFAULT_BACKUP_VERSION_COUNT,
+    () => initialCache?.backupVersionCount ?? DEFAULT_BACKUP_VERSION_COUNT,
   );
   const [backupVersionSaved, setBackupVersionSaved] = useState(false);
   const [backupFrequency, setBackupFrequencyState] = useState(
-    DEFAULT_BACKUP_FREQUENCY,
+    () => initialCache?.backupFrequency || DEFAULT_BACKUP_FREQUENCY,
   );
   const [backupTimesPerPeriod, setBackupTimesPerPeriodState] = useState(
-    DEFAULT_BACKUP_TIMES_PER_PERIOD,
+    () => initialCache?.backupTimesPerPeriod ?? DEFAULT_BACKUP_TIMES_PER_PERIOD,
   );
-  const [nextBackupAt, setNextBackupAt] = useState(0);
-  const [recentBackups, setRecentBackups] = useState([]);
+  const [nextBackupAt, setNextBackupAt] = useState(
+    () => initialCache?.nextBackupAt || 0,
+  );
+  const [recentBackups, setRecentBackups] = useState(
+    () => initialCache?.recentBackups || [],
+  );
   const [backupLockMessage, setBackupLockMessage] = useState(
-    'Complete profile setup to use backup and restore'
+    () =>
+      initialCache?.backupLockMessage ||
+      'Complete profile setup to use backup and restore',
   );
   const progressStartRef = useRef(0);
   const progressAnim = useRef(new Animated.Value(0)).current;
@@ -124,14 +169,29 @@ const BackupScreen = ({navigation}) => {
   const recentBackupsLoadRef = useRef(null);
 
   const loadSettings = async () => {
-    const storedEmail = await AsyncStorage.getItem('backup.accountEmail');
-    const enabled = await isAutoBackupEnabled();
-    const last = await AsyncStorage.getItem('backup.lastSuccessAt');
-    const mediaPrefs = await readMediaBackupPreferences();
-    const versionCount = await getBackupVersionCount();
-    const schedule = await getAutoBackupSchedule();
-    const nextAt = await getNextAutoBackupAt();
-    const gate = await getBackupProfileGateState();
+    const [
+      storedEmail,
+      enabled,
+      last,
+      mediaPrefs,
+      versionCount,
+      schedule,
+      nextAt,
+      gate,
+    ] = await Promise.all([
+      AsyncStorage.getItem('backup.accountEmail'),
+      isAutoBackupEnabled(),
+      AsyncStorage.getItem('backup.lastSuccessAt'),
+      readMediaBackupPreferences(),
+      getBackupVersionCount(),
+      getAutoBackupSchedule(),
+      getNextAutoBackupAt(),
+      getBackupProfileGateState(),
+    ]);
+    const formattedLast = last ? new Date(Number(last)).toLocaleString() : '';
+    const lockMsg =
+      gate.message || 'Complete profile setup to use backup and restore';
+
     setAccountEmail(storedEmail || '');
     setBackupEnabled(enabled);
     setIncludeReceipts(mediaPrefs.includeReceipts);
@@ -141,29 +201,59 @@ const BackupScreen = ({navigation}) => {
     setBackupTimesPerPeriodState(schedule.timesPerPeriod);
     setNextBackupAt(nextAt);
     setBackupLocked(!gate.ready);
-    setBackupLockMessage(gate.message || 'Complete profile setup to use backup and restore');
-    if (last) {
-      const date = new Date(Number(last));
-      setLastBackupAt(date.toLocaleString());
-    } else {
-      setLastBackupAt('');
-    }
+    setBackupLockMessage(lockMsg);
+    setLastBackupAt(formattedLast);
+
+    writeBackupScreenCache({
+      accountEmail: storedEmail || '',
+      backupEnabled: enabled,
+      includeReceipts: mediaPrefs.includeReceipts,
+      includeVoiceNotes: mediaPrefs.includeVoiceNotes,
+      backupVersionCount: versionCount,
+      backupFrequency: schedule.frequency,
+      backupTimesPerPeriod: schedule.timesPerPeriod,
+      nextBackupAt: nextAt,
+      backupLocked: !gate.ready,
+      backupLockMessage: lockMsg,
+      lastBackupAt: formattedLast,
+    });
+    return gate;
   };
 
-  const loadRecentBackups = async () => {
+  const loadRecentBackups = async ({force = false, gate: resolvedGate = null} = {}) => {
     if (recentBackupsLoadRef.current) {
       return recentBackupsLoadRef.current;
     }
+    const cached = readBackupScreenCache();
+    if (
+      !force &&
+      cached &&
+      Array.isArray(cached.recentBackups) &&
+      Date.now() - Number(cached.recentBackupsFetchedAt || 0) < RECENT_BACKUPS_CACHE_TTL_MS
+    ) {
+      setRecentBackups(cached.recentBackups);
+      return;
+    }
     const loadPromise = (async () => {
       try {
-        const gate = await getBackupProfileGateState();
+        const gate = resolvedGate || (await getBackupProfileGateState());
         if (!gate.ready) {
           setRecentBackups([]);
+          writeBackupScreenCache({
+            recentBackups: [],
+            recentBackupsFetchedAt: Date.now(),
+          });
           return;
         }
         const {backups, versionCount} = await getRecentBackupsForCurrentUser();
+        const safeBackups = backups || [];
         setBackupVersionCountState(versionCount);
-        setRecentBackups(backups || []);
+        setRecentBackups(safeBackups);
+        writeBackupScreenCache({
+          backupVersionCount: versionCount,
+          recentBackups: safeBackups,
+          recentBackupsFetchedAt: Date.now(),
+        });
       } catch (error) {
         console.warn('Failed to load recent backups:', error);
       } finally {
@@ -175,14 +265,11 @@ const BackupScreen = ({navigation}) => {
   };
 
   useEffect(() => {
-    loadSettings();
-    loadRecentBackups();
-  }, []);
-
-  useEffect(() => {
     const unsubscribe = navigation.addListener('focus', () => {
-      loadSettings();
-      loadRecentBackups();
+      void (async () => {
+        const gate = await loadSettings();
+        await loadRecentBackups({gate});
+      })();
     });
     return unsubscribe;
   }, [navigation]);
@@ -200,6 +287,11 @@ const BackupScreen = ({navigation}) => {
       if (nextEmail) {
         setAccountEmail(nextEmail);
         await AsyncStorage.setItem('backup.accountEmail', nextEmail);
+        writeBackupScreenCache({
+          accountEmail: nextEmail,
+          recentBackupsFetchedAt: 0,
+        });
+        await loadRecentBackups({force: true});
       }
     } catch (error) {
       console.error('Failed to change backup account:', error);
@@ -325,7 +417,13 @@ const BackupScreen = ({navigation}) => {
       const saved = await setBackupVersionCount(value);
       setBackupVersionCountState(saved);
       const {backups} = await getRecentBackupsForCurrentUser();
-      setRecentBackups(backups || []);
+      const safeBackups = backups || [];
+      setRecentBackups(safeBackups);
+      writeBackupScreenCache({
+        backupVersionCount: saved,
+        recentBackups: safeBackups,
+        recentBackupsFetchedAt: Date.now(),
+      });
       setBackupVersionSaved(true);
       showToast('Backup version setting updated', 'success');
       setTimeout(() => setBackupVersionSaved(false), 1200);
@@ -411,13 +509,22 @@ const BackupScreen = ({navigation}) => {
       DeviceEventEmitter.emit('backup:manualStatus', true);
       await new Promise(resolve => requestAnimationFrame(resolve));
       await new Promise(resolve => setTimeout(resolve, 100));
-      await runManualBackupNow({
+      const result = await runManualBackupNow({
         accountEmail,
         includeReceipts,
         includeVoiceNotes,
       });
-      await loadSettings();
-      await loadRecentBackups();
+      if (result?.skipped) {
+        setProgressTitle('Already backed up');
+        setProgressSubtitle('No new changes since last backup.');
+        finishFakeProgress();
+        await waitMinVisible();
+        closeProgressModal();
+        showToast('Everything is already backed up', 'success');
+        return;
+      }
+      const gate = await loadSettings();
+      await loadRecentBackups({force: true, gate});
       setProgressTitle('Backup finished');
       setProgressSubtitle('Backup completed.');
       finishFakeProgress();

@@ -1,12 +1,14 @@
 import React from 'react';
 import {
-  Modal,
   View,
   Text,
   TextInput,
   TouchableOpacity,
   ActivityIndicator,
 } from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {spacing} from '../utils/theme';
+import AppModal from './ui/AppModal';
 
 const RenameAccountModal = ({
   visible,
@@ -18,11 +20,10 @@ const RenameAccountModal = ({
   inputRef,
   styles,
 }) => {
+  const insets = useSafeAreaInsets();
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
-      animationType="none"
       onRequestClose={onClose}>
       <View style={styles.modalOverlay}>
         <TouchableOpacity
@@ -30,7 +31,7 @@ const RenameAccountModal = ({
           activeOpacity={1}
           onPress={onClose}
         />
-        <View style={styles.modalSheet}>
+        <View style={[styles.modalSheet, {paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm)}]}>
           <View style={styles.modalHandle} />
           <Text style={styles.modalTitle}>Rename Account</Text>
           <TextInput
@@ -54,7 +55,7 @@ const RenameAccountModal = ({
           </TouchableOpacity>
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

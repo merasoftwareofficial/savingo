@@ -7,15 +7,16 @@ import {
   Pressable,
   FlatList,
   Platform,
-  Modal,
   TextInput,
   Animated,
   DeviceEventEmitter,
   InteractionManager,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import MaterialIcon from 'react-native-vector-icons/MaterialIcons'; // For push-pin icon
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {spacing, fontSize, fontWeight, radius, typography} from '../utils/theme';
 import Card from '../components/ui/Card';
 import EmptyState from '../components/ui/EmptyState';
@@ -152,6 +153,7 @@ const sortContactsByPinned = (contactsList, pinnedIds, latestDates = {}) => {
 
 const LedgerScreen = ({navigation}) => {
   const {colors} = useTheme();
+  const insets = useSafeAreaInsets();
   const {showAlert} = useAppAlert();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   const themedAlert = useCallback(
@@ -587,6 +589,13 @@ const LedgerScreen = ({navigation}) => {
         loadStoredDataRef.current?.();
         return;
       }
+      // Refresh metrics synchronously on focus so returning from an entry edit never lags behind animation.
+      try {
+        setContactBalances(getAllContactBalances());
+        setOverallBalance(getLedgerStatistics());
+      } catch (err) {
+        console.warn('Immediate focus metrics refresh failed:', err);
+      }
       focusTask = InteractionManager.runAfterInteractions(async () => {
         focusTask = null;
         const perf = createPerfTimer('ledger-screen', 'focus-load-balances');
@@ -605,6 +614,19 @@ const LedgerScreen = ({navigation}) => {
       unsubscribeBlur();
     };
   }, [navigation, contactsHydrated, loadBalances]);
+
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener('ledger:updated', () => {
+      try {
+        setContactBalances(getAllContactBalances());
+        setOverallBalance(getLedgerStatistics());
+        setLatestTransactionDates(getLatestTransactionDateByContact());
+      } catch (err) {
+        console.warn('ledger:updated metrics refresh failed:', err);
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     if (!contactsHydrated) {
@@ -1317,10 +1339,8 @@ const LedgerScreen = ({navigation}) => {
       />
 
       {/* Context Menu Modal */}
-      <Modal
+      <AppModal
         visible={contextMenuVisible}
-        transparent
-        animationType="none"
         onRequestClose={closeContextMenu}>
         <Animated.View
           style={[
@@ -1335,6 +1355,7 @@ const LedgerScreen = ({navigation}) => {
           <Animated.View
             style={[
               styles.contextMenuContainer,
+              {paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.xs)},
               {transform: [{translateY: contentTranslateY}]},
             ]}>
             <View style={styles.contextMenuHeader}>
@@ -1378,12 +1399,11 @@ const LedgerScreen = ({navigation}) => {
             </TouchableOpacity>
           </Animated.View>
         </Animated.View>
-      </Modal>
+      </AppModal>
 
       {/* Rename Contact Modal */}
-      <Modal
+      <AppModal
         visible={renameModalVisible}
-        transparent
         animationType="fade"
         onRequestClose={closeRenameModal}>
         <View style={styles.modalOverlay}>
@@ -1417,7 +1437,7 @@ const LedgerScreen = ({navigation}) => {
             </View>
           </View>
         </View>
-      </Modal>
+      </AppModal>
     </View>
   );
 };

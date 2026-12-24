@@ -9,7 +9,6 @@ import {
   Pressable,
   TouchableOpacity,
   ActivityIndicator,
-  Modal,
   Dimensions,
   Animated,
   Easing,
@@ -22,6 +21,7 @@ import {
   ScrollView,
   DeviceEventEmitter,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
 import RNFS from 'react-native-fs';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -76,6 +76,7 @@ import {
   getActiveRecurringSchedules,
   SCHEDULE_EXECUTED_EVENT,
 } from '../services/recurringDatabase';
+import {getSessionBackDate} from '../services/accountsEntryDateSession';
 import {
   canApplyAmountEditWithEntries,
   canWithdrawAtTimestampWithEntries,
@@ -269,7 +270,9 @@ const AccountDetailScreen = ({route, navigation}) => {
   const [transferAccounts, setTransferAccounts] = useState([]);
   const [transferTarget, setTransferTarget] = useState(null);
   const [transferAmount, setTransferAmount] = useState(0);
-  const [entryDate, setEntryDate] = useState(new Date());
+  const [entryDate, setEntryDate] = useState(
+    () => getSessionBackDate() || new Date(),
+  );
   const [quickPeriod, setQuickPeriod] = useState('1month');
   const [customStartDate, setCustomStartDate] = useState(null);
   const [customEndDate, setCustomEndDate] = useState(null);
@@ -2445,9 +2448,8 @@ const AccountDetailScreen = ({route, navigation}) => {
         {renderAddReceiptSheet()}
       </BottomSheet>
 
-      <Modal
+      <AppModal
         visible={receiptPreviewVisible}
-        transparent
         animationType="fade"
         onRequestClose={closeReceiptPreview}>
         <View style={styles.previewOverlay}>
@@ -2464,12 +2466,10 @@ const AccountDetailScreen = ({route, navigation}) => {
             />
           </View>
         </View>
-      </Modal>
+      </AppModal>
 
-      <Modal
+      <AppModal
         visible={optionsVisible}
-        transparent
-        animationType="none"
         onRequestClose={closeOptionsMenu}>
         <Animated.View
           style={[
@@ -2487,6 +2487,7 @@ const AccountDetailScreen = ({route, navigation}) => {
               styles.optionsContainer,
               {
                 backgroundColor: popupSurfaceColor,
+                paddingBottom: Math.max(spacing.md, insets.bottom + spacing.xs),
                 shadowColor: themeColors.shadow || colors.black,
               },
               {transform: [{translateY: optionsContentTranslateY}]},
@@ -2736,7 +2737,7 @@ const AccountDetailScreen = ({route, navigation}) => {
             </TouchableOpacity>
           </Animated.View>
         </Animated.View>
-      </Modal>
+      </AppModal>
 
       <EditAmountModal
         visible={editAmountVisible}

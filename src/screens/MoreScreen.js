@@ -6,7 +6,6 @@ import {
   View,
   Text,
   Image,
-  Modal,
   StyleSheet,
   ScrollView,
   TouchableOpacity,
@@ -20,6 +19,7 @@ import {
   NativeModules,
   Linking,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {auth} from '../config/firebase';
@@ -57,6 +57,7 @@ import {getVaguePhoneError} from '../utils/phoneValidation';
 import {useTheme} from '../context/ThemeContext';
 import {withAlpha} from '../utils/color';
 import {useAppAlert} from '../context/AppAlertContext';
+import {SUPPORT_EMAIL, openSupportEmail} from '../utils/supportContact';
 import {useSessionUser} from '../context/SessionUserContext';
 import {clearStartupStateForLogout} from '../services/startupCoordinator';
 import TabSwipeSurface from '../components/TabSwipeSurface';
@@ -697,24 +698,13 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
 
   const menuGroups = [
     {
-      id: 'account',
-      title: 'Account',
+      id: 'preferences',
+      title: 'Preferences',
       items: [
-        {
-          id: 'profile-settings',
-          title: 'Profile settings',
-          icon: 'person-outline',
-          onPress: () => navigation.navigate('ProfileSettings', {user: currentUser}),
-        },
-        {
-          id: 'backup',
-          title: 'Backup & restore',
-          icon: 'cloud-upload-outline',
-          onPress: () => navigation.navigate('Backup'),
-        },
         {
           id: 'settings',
           title: 'Settings',
+          subtitle: 'Backup, theme, accounts & app settings',
           icon: 'settings-outline',
           onPress: () => navigation.navigate('Settings'),
         },
@@ -731,16 +721,18 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
           onPress: () => navigation.navigate('FAQs'),
         },
         {
-          id: 'help-whatsapp',
-          title: 'Help on WhatsApp',
-          icon: 'logo-whatsapp',
-          onPress: () => {
-            const message = 'Hello, I would like to learn about Savingo.';
-            const whatsappURL = `whatsapp://send?text=${encodeURIComponent(message)}`;
-            Linking.openURL(whatsappURL).catch(() =>
-              themedAlert('Error', 'WhatsApp is not installed on your device.'),
-            );
-          },
+          id: 'email-support',
+          title: 'Email Support',
+          subtitle: SUPPORT_EMAIL,
+          icon: 'mail-outline',
+          onPress: () =>
+            void openSupportEmail({
+              onFallback: email =>
+                themedAlert(
+                  'Email Support',
+                  `No email app found. Contact us at ${email} (copied to clipboard).`,
+                ),
+            }),
         },
       ],
     },
@@ -787,7 +779,13 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
 
   return (
     <TabSwipeSurface enabled={!profileVisible} onSwipe={dx => {
-      if (dx > 0) navigation.navigate('Home', {screen: 'Ledger'});
+      if (dx > 0) {
+        if (navigation.canGoBack()) {
+          navigation.goBack();
+        } else {
+          navigation.navigate('Home', {screen: 'Ledger'});
+        }
+      }
     }}>
     <View style={styles.container}>
       <Animated.View style={styles.animatedContainer}>
@@ -841,6 +839,7 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
                     key={item.id}
                     icon={item.icon}
                     title={item.title}
+                    subtitle={item.subtitle}
                     value={item.value}
                     chevron
                     divider={index < group.items.length - 1}
@@ -856,9 +855,8 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
           </Card>
         </ScrollView>
       </Animated.View>
-      <Modal
+      <AppModal
         visible={logoutConfirmVisible}
-        transparent
         animationType="fade"
         onRequestClose={() => {
           if (!logoutProcessing) {
@@ -900,7 +898,7 @@ const MoreScreen = ({navigation, route, user, onProfileUpdate}) => {
             </View>
           </View>
         </View>
-      </Modal>
+      </AppModal>
     </View>
     </TabSwipeSurface>
   );

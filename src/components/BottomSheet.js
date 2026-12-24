@@ -1,6 +1,5 @@
 import React, {useRef, useEffect} from 'react';
 import {
-  Modal,
   View,
   TouchableOpacity,
   Animated,
@@ -8,6 +7,7 @@ import {
   ScrollView,
   PanResponder,
 } from 'react-native';
+import AppModal from './ui/AppModal';
 import {radius, spacing} from '../utils/theme';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useTheme} from '../context/ThemeContext';
@@ -116,12 +116,8 @@ const BottomSheet = ({visible, onClose, title, subtitle, children}) => {
   }
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
-      animationType="none"
-      statusBarTranslucent
-      navigationBarTranslucent
       onRequestClose={onClose}>
       <Animated.View style={[styles.overlay, {opacity: overlayOpacity}]}>
         <TouchableOpacity
@@ -148,7 +144,7 @@ const BottomSheet = ({visible, onClose, title, subtitle, children}) => {
           </ScrollView>
         </Animated.View>
       </Animated.View>
-    </Modal>
+    </AppModal>
   );
 };
 

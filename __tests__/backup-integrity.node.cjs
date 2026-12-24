@@ -291,3 +291,38 @@ test('backup code never opens or closes its own database handles', () => {
   const source = readFileSync(path.join(__dirname, '../src/services/backupService.js'), 'utf8');
   assert.equal(/\bopen\(\{|\.close\(\)/.test(source), false);
 });
+
+test('shouldSkipDuplicateBackup skips only when hash matches and Drive backup exists', () => {
+  assert.equal(
+    files.shouldSkipDuplicateBackup({
+      currentHash: 'hash_abc',
+      lastLocalHash: 'hash_abc',
+      latestDriveFile: {id: 'drive_1'},
+    }),
+    true,
+  );
+  assert.equal(
+    files.shouldSkipDuplicateBackup({
+      currentHash: 'hash_abc',
+      lastLocalHash: '',
+      latestDriveFile: {id: 'drive_1', appProperties: {snapshotHash: 'hash_abc'}},
+    }),
+    true,
+  );
+  assert.equal(
+    files.shouldSkipDuplicateBackup({
+      currentHash: 'hash_changed',
+      lastLocalHash: 'hash_abc',
+      latestDriveFile: {id: 'drive_1', appProperties: {snapshotHash: 'hash_abc'}},
+    }),
+    false,
+  );
+  assert.equal(
+    files.shouldSkipDuplicateBackup({
+      currentHash: 'hash_abc',
+      lastLocalHash: 'hash_abc',
+      latestDriveFile: null,
+    }),
+    false,
+  );
+});

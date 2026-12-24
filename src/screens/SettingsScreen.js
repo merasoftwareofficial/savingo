@@ -125,7 +125,6 @@ const SettingsScreen = ({navigation}) => {
       loadSettings();
     };
     const unsubscribe = navigation.addListener('focus', handleFocus);
-    handleFocus();
     return unsubscribe;
   }, [navigation]);
 
@@ -327,6 +326,17 @@ const SettingsScreen = ({navigation}) => {
       <ScrollView
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}>
+        <SectionHeader title="Data & Backup" />
+        <Card padded={false} style={styles.group}>
+          <ListRow
+            icon="cloud-upload-outline"
+            title="Backup & restore"
+            subtitle="Google Drive backup & restore"
+            chevron
+            onPress={() => navigation.navigate('Backup')}
+          />
+        </Card>
+
         <SectionHeader title="System" />
         <Card padded={false} style={styles.group}>
           <ListRow

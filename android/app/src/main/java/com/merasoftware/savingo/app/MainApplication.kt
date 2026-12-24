@@ -30,6 +30,7 @@ class MainApplication : Application(), ReactApplication {
             add(AccountShortcutPackage())
             add(ScheduledAlarmPackage())
             add(ChatDraftPackage())
+            add(ImeComposerPackage())
             add(VoiceNotePackage())
           }
 

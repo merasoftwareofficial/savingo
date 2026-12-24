@@ -3,13 +3,13 @@ import {
   View,
   Text,
   TouchableOpacity,
-  Modal,
   Animated,
   StyleSheet,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
+import AppModal from './ui/AppModal';
 
 const WelcomePopup = ({visible, onDismiss}) => {
   const {colors} = useTheme();
@@ -134,12 +134,9 @@ const WelcomePopup = ({visible, onDismiss}) => {
   }
 
   return (
-    <Modal
-      transparent
+    <AppModal
       visible={visible}
-      animationType="none"
-      onRequestClose={onDismiss}
-      statusBarTranslucent>
+      onRequestClose={onDismiss}>
       <Animated.View style={[styles.overlay, {opacity: fadeAnim}]}>
         <Animated.View
           style={[styles.card, {transform: [{translateY: slideAnim}]}]}>
@@ -169,7 +166,7 @@ const WelcomePopup = ({visible, onDismiss}) => {
               <Icon name="headset-outline" size={13} color={colors.text.light} />
               <Text style={styles.supportSubText}>
                 Talk to us:{' '}
-                <Text style={styles.supportPath}>More {'>'} Support {'>'} Whatsapp</Text>
+                <Text style={styles.supportPath}>More {'>'} Help & support {'>'} Email Support</Text>
               </Text>
             </View>
           </View>
@@ -183,7 +180,7 @@ const WelcomePopup = ({visible, onDismiss}) => {
           </TouchableOpacity>
         </Animated.View>
       </Animated.View>
-    </Modal>
+    </AppModal>
   );
 };
 

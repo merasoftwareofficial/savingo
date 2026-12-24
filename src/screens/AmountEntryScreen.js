@@ -37,6 +37,11 @@ import {getAllAccounts} from '../services/accountsDatabase';
 import {createTransaction, calculateAccountBalance, getTransactionsByAccount} from '../services/transactionsDatabase';
 import {createScheduledEntry} from '../services/recurringDatabase';
 import {
+  getSessionBackDate,
+  setSessionBackDate,
+  clearSessionBackDate,
+} from '../services/accountsEntryDateSession';
+import {
   canScheduleExactAlarms,
   openExactAlarmSettings,
 } from '../services/scheduledAlarmService';
@@ -166,10 +171,19 @@ const AmountEntryScreen = ({route, navigation}) => {
     NOTE_INPUT_SINGLE_LINE_HEIGHT,
   );
   const [withdrawReceiptUri, setWithdrawReceiptUri] = useState('');
-  const [entryDate, setEntryDate] = useState(
-    initialEntryDate ? new Date(initialEntryDate) : new Date(),
+  const isLedgerFlowFlag = Boolean(ledgerAction);
+  const [entryDate, setEntryDate] = useState(() => {
+    if (!isLedgerFlowFlag) {
+      const sessionDate = getSessionBackDate();
+      if (sessionDate) {
+        return sessionDate;
+      }
+    }
+    return initialEntryDate ? new Date(initialEntryDate) : new Date();
+  });
+  const [scheduleApplied, setScheduleApplied] = useState(
+    () => !isLedgerFlowFlag && Boolean(getSessionBackDate()),
   );
-  const [scheduleApplied, setScheduleApplied] = useState(false);
   const [schedulePopupVisible, setSchedulePopupVisible] = useState(false);
   const [repeatType, setRepeatType] = useState('Once');
   const [draftRepeatType, setDraftRepeatType] = useState('Once');
@@ -1767,7 +1781,15 @@ const AmountEntryScreen = ({route, navigation}) => {
 
   const handleScheduleDone = () => {
     if (draftEntryDate) {
-      setEntryDate(clampToNow(new Date(draftEntryDate)));
+      const resolvedDate = clampToNow(new Date(draftEntryDate));
+      setEntryDate(resolvedDate);
+      if (!isLedgerFlow) {
+        if (!isFutureEntryDate(resolvedDate)) {
+          setSessionBackDate(resolvedDate);
+        } else {
+          clearSessionBackDate();
+        }
+      }
     }
     setRepeatType(draftRepeatType);
     setScheduleApplied(true);
@@ -1775,8 +1797,22 @@ const AmountEntryScreen = ({route, navigation}) => {
     setRepeatMenuVisible(false);
   };
 
+  const handleResetToToday = () => {
+    const nowDate = new Date();
+    clearSessionBackDate();
+    setEntryDate(nowDate);
+    setDraftEntryDate(clampToNow(nowDate));
+    setRepeatType('Once');
+    setDraftRepeatType('Once');
+    setScheduleApplied(false);
+    setSchedulePopupVisible(false);
+    setRepeatMenuVisible(false);
+  };
+
   const scheduleCtaLabel = scheduleApplied
     ? `${formatDateDisplay(entryDate)} ${formatTimeDisplay(entryDate)}`
+    : !isLedgerFlow
+    ? 'Create Back-Date Entry'
     : 'Schedule';
 
   const scheduleDoneLabel = `Set at ${formatDateDisplay(pickerValue)} ${formatTimeDisplay(
@@ -1901,12 +1937,24 @@ const AmountEntryScreen = ({route, navigation}) => {
             />
           </Pressable>
           <View style={styles.centerScheduleBlock}>
-            <TouchableOpacity
-              style={styles.scheduleCta}
-              onPress={openSchedulePopup}
-              activeOpacity={0.9}>
-              <Text style={styles.scheduleCtaText}>{scheduleCtaLabel}</Text>
-            </TouchableOpacity>
+            <View style={styles.scheduleCta}>
+              <TouchableOpacity
+                onPress={openSchedulePopup}
+                activeOpacity={0.9}>
+                <Text style={styles.scheduleCtaText}>{scheduleCtaLabel}</Text>
+              </TouchableOpacity>
+              {!isLedgerFlow && scheduleApplied ? (
+                <>
+                  <View style={styles.scheduleCtaDivider} />
+                  <TouchableOpacity
+                    onPress={handleResetToToday}
+                    hitSlop={{top: 8, bottom: 8, left: 8, right: 8}}
+                    activeOpacity={0.75}>
+                    <Icon name="close-circle" size={16} color={colors.primary} />
+                  </TouchableOpacity>
+                </>
+              ) : null}
+            </View>
           </View>
             </View>
 
@@ -2241,6 +2289,15 @@ const AmountEntryScreen = ({route, navigation}) => {
             <Pressable style={styles.scheduleBackdrop} onPress={closeSchedulePopup} />
             <View style={[styles.schedulePanel, {marginBottom: Math.max(insets.bottom, spacing.sm) + 40}]}>
               <View style={styles.scheduleHeader}>
+                {!isLedgerFlow && (scheduleApplied || getSessionBackDate()) ? (
+                  <TouchableOpacity
+                    onPress={handleResetToToday}
+                    style={styles.scheduleResetButton}>
+                    <Text style={styles.scheduleResetText}>Reset to Today</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <View />
+                )}
                 <TouchableOpacity
                   onPress={closeSchedulePopup}
                   style={styles.scheduleCloseButton}>
@@ -2554,12 +2611,20 @@ const createStyles = colors => StyleSheet.create({
     gap: spacing.xs,
   },
   scheduleCta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs + 2,
     paddingVertical: 10,
     paddingHorizontal: spacing.lg,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: colors.primary,
     backgroundColor: colors.surfaceMuted,
+  },
+  scheduleCtaDivider: {
+    width: 1,
+    height: 14,
+    backgroundColor: colors.border,
   },
   scheduleCtaText: {
     fontSize: fontSize.small,
@@ -2716,8 +2781,19 @@ const createStyles = colors => StyleSheet.create({
   scheduleHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'flex-end',
+    justifyContent: 'space-between',
     marginBottom: spacing.xs,
+  },
+  scheduleResetButton: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: colors.primarySoft,
+  },
+  scheduleResetText: {
+    fontSize: fontSize.small,
+    fontWeight: fontWeight.semibold,
+    color: colors.primary,
   },
   scheduleCloseButton: {
     padding: 4,

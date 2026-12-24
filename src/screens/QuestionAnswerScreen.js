@@ -5,7 +5,6 @@ import {
   StyleSheet,
   ScrollView,
   TouchableOpacity,
-  Linking,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -14,6 +13,7 @@ import {useToast} from '../hooks/useToast';
 import TexturedSurface from '../components/TexturedSurface';
 import {useTheme} from '../context/ThemeContext';
 import {useAppAlert} from '../context/AppAlertContext';
+import {openSupportEmail} from '../utils/supportContact';
 
 const QuestionAnswerScreen = ({navigation, route}) => {
   const insets = useSafeAreaInsets();
@@ -61,12 +61,15 @@ const QuestionAnswerScreen = ({navigation, route}) => {
     showToast(message, 'success');
   };
 
-  const handleWhatsAppPress = () => {
-    const message = 'Hello, I would like to learn about Savingo.';
-    const whatsappURL = `whatsapp://send?text=${encodeURIComponent(message)}`;
-    Linking.openURL(whatsappURL).catch(err =>
-      themedAlert('Error', 'WhatsApp is not installed on your device.')
-    );
+  const handleEmailSupportPress = () => {
+    void openSupportEmail({
+      subject: question?.question ? `Savingo Support: ${question.question}` : '',
+      onFallback: email =>
+        themedAlert(
+          'Email Support',
+          `No email app found. Contact us at ${email} (copied to clipboard).`,
+        ),
+    });
   };
 
   return (
@@ -133,13 +136,13 @@ const QuestionAnswerScreen = ({navigation, route}) => {
           <Text style={styles.bottomText}>Didn't find your question?</Text>
           <View style={styles.buttonRow}>
             <TouchableOpacity
-              style={[styles.contactButton, styles.whatsappButton]}
-              onPress={handleWhatsAppPress}
+              style={[styles.contactButton, styles.emailButton]}
+              onPress={handleEmailSupportPress}
               activeOpacity={0.8}
               accessibilityRole="button"
-              accessibilityLabel="Chat with us on WhatsApp">
-              <Icon name="logo-whatsapp" size={18} color={colors.white} />
-              <Text style={styles.buttonText}>CHAT WITH US</Text>
+              accessibilityLabel="Email support">
+              <Icon name="mail-outline" size={18} color={colors.white} />
+              <Text style={styles.buttonText}>EMAIL SUPPORT</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -263,8 +266,8 @@ const createStyles = colors => StyleSheet.create({
     borderRadius: 8,
     gap: spacing.xs,
   },
-  whatsappButton: {
-    backgroundColor: '#25D366',
+  emailButton: {
+    backgroundColor: colors.primary,
   },
   buttonText: {
     fontSize: fontSize.small,

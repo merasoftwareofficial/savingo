@@ -3,7 +3,6 @@ import {
   View,
   Text,
   Image,
-  Modal,
   StyleSheet,
   ScrollView,
   TouchableOpacity,
@@ -17,12 +16,13 @@ import {
   Platform,
   Linking,
 } from 'react-native';
+import AppModal from '../components/ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import {auth} from '../config/firebase';
 import {GoogleSignin} from '@react-native-google-signin/google-signin';
-import {spacing, fontSize, fontWeight} from '../utils/theme';
+import {spacing, fontSize, fontWeight, radius} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
 import {withAlpha} from '../utils/color';
 import {useSessionUser} from '../context/SessionUserContext';
@@ -37,7 +37,10 @@ import {syncUserProfileToCloud} from '../services/userProfileService';
 import {markBackupDirty} from '../utils/backupQueue';
 import {COUNTRIES, countryToCurrency} from '../utils/countries';
 import CurrencyPickerModal, {CURRENCIES} from '../components/CurrencyPickerModal';
-import TexturedSurface from '../components/TexturedSurface';
+import PageHeader from '../components/ui/PageHeader';
+import Card from '../components/ui/Card';
+import ListRow from '../components/ui/ListRow';
+import SectionHeader from '../components/ui/SectionHeader';
 import BottomSheet from '../components/BottomSheet';
 import {getVaguePhoneError} from '../utils/phoneValidation';
 
@@ -73,6 +76,21 @@ const withImageCacheBust = uri => {
 const getCurrencyLabel = symbol => {
   const match = CURRENCIES.find(item => item.symbol === symbol);
   return match ? match.label : symbol;
+};
+
+const formatDobDisplay = value => {
+  if (!value) {
+    return '';
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  return date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
 };
 
 const OCCUPATION_OPTIONS = [
@@ -165,7 +183,6 @@ const isPhoneAlreadyInUse = async (fullPhoneNumber, selfFirebaseUid) => {
 };
 
 const ProfileSettings = ({navigation, route}) => {
-  const insets = useSafeAreaInsets();
   const {colors} = useTheme();
   const {sessionUser, updateSessionUser} = useSessionUser();
   const {showToast} = useToast();
@@ -185,6 +202,8 @@ const ProfileSettings = ({navigation, route}) => {
   const [requestingPhoneClaim, setRequestingPhoneClaim] = React.useState(false);
   const [hasPhoneEdited, setHasPhoneEdited] = React.useState(false);
   const [draftGender, setDraftGender] = React.useState('');
+  const [draftDob, setDraftDob] = React.useState('');
+  const [showDobPicker, setShowDobPicker] = React.useState(false);
   const [draftUsername, setDraftUsername] = React.useState('');
   const [draftBio, setDraftBio] = React.useState('');
   const [occupationChoice, setOccupationChoice] = React.useState('');
@@ -327,12 +346,14 @@ const ProfileSettings = ({navigation, route}) => {
       ),
     );
     setDraftGender(profileUser?.gender || '');
+    setDraftDob(profileUser?.dob || '');
     setDraftUsername(profileUser?.username || '');
     setDraftBio(profileUser?.bio || '');
     setDraftPhoto(normalizeImageUri(profileUser?.photoURL || ''));
     const currency =
       profileUser?.currencySymbol ||
       profileUser?.currency ||
+      profileUser?.currency_symbol ||
       countryToCurrency[inferredCountry] ||
       '';
     setDraftCurrency(currency);
@@ -507,6 +528,7 @@ const ProfileSettings = ({navigation, route}) => {
     const effectiveCurrency =
       draftCurrency ||
       currentUser?.currencySymbol ||
+      currentUser?.currency ||
       countryToCurrency[effectiveCountry] ||
       '₹';
 
@@ -518,7 +540,9 @@ const ProfileSettings = ({navigation, route}) => {
       phoneNumber: fullPhoneNumber,
       country: effectiveCountry,
       currencySymbol: effectiveCurrency,
+      currency: effectiveCurrency,
       gender: draftGender || null,
+      dob: draftDob || null,
       occupation: occupationValue || null,
       bio: draftBio.trim() || null,
       setupComplete: true,
@@ -537,8 +561,10 @@ const ProfileSettings = ({navigation, route}) => {
       displayName: draftName.trim(),
       mobile: fullPhoneNumber || null,
       country: effectiveCountry,
+      currency: effectiveCurrency,
       currencySymbol: effectiveCurrency,
       gender: draftGender || null,
+      dob: draftDob || null,
       occupation: occupationValue || null,
       bio: draftBio.trim() || null,
       setupComplete: true,
@@ -563,6 +589,7 @@ const ProfileSettings = ({navigation, route}) => {
     draftPhoneNumber,
     selectedCountry,
     draftGender,
+    draftDob,
     draftBio,
     draftCurrency,
     occupationChoice,
@@ -635,33 +662,35 @@ const ProfileSettings = ({navigation, route}) => {
     }
   };
 
+  const activeCurrency = draftCurrency || countryToCurrency[selectedCountry] || '₹';
+  const genderDisplayLabel = draftGender
+    ? draftGender === 'Other'
+      ? 'I would not prefer'
+      : draftGender
+    : 'Select gender';
+  const occupationDisplayLabel =
+    occupationChoice === 'manual'
+      ? manualOccupation || 'Manual'
+      : occupationChoice || 'Optional';
+  const dobDisplayLabel = formatDobDisplay(draftDob) || 'Optional';
+
   return (
     <View style={styles.container}>
-      <TexturedSurface
-        style={[
-          styles.header,
-          {
-            paddingTop: spacing.sm + insets.top,
-          },
-        ]}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => {
-            if (navigation.canGoBack()) {
-              navigation.goBack();
-            }
-          }}>
-          <Icon name="chevron-back" size={22} color={colors.headerIcon} />
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>Profile Settings</Text>
-        <View style={styles.headerSpacer} />
-      </TexturedSurface>
+      <PageHeader
+        title="Profile Settings"
+        onBackPress={() => {
+          if (navigation.canGoBack()) {
+            navigation.goBack();
+          }
+        }}
+      />
 
       <ScrollView
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}>
-        <View style={styles.profileIdentityCard}>
+        <Card style={styles.profileIdentityCard}>
           <View style={styles.profileIdentityImageWrap}>
             <View style={styles.profileIdentityImageContainer}>
               <TouchableOpacity
@@ -697,185 +726,192 @@ const ProfileSettings = ({navigation, route}) => {
               Username
             </Text>
             <Text style={styles.profileIdentityValue} numberOfLines={1}>
-              {draftUsername || currentUser?.username || '-'}
+              {draftUsername ? `@${draftUsername}` : currentUser?.username ? `@${currentUser.username}` : '-'}
             </Text>
           </View>
-        </View>
+        </Card>
 
-          <View style={styles.formCard}>
-          <Text style={styles.label}>Name</Text>
-          <TextInput
-            style={styles.input}
-            value={draftName}
-            onChangeText={setDraftName}
-            placeholder="Enter your name"
-          />
-
-          <View style={styles.formSectionDivider} />
-
-          <Text style={styles.label}>Country & Phone Number</Text>
-          <View style={[styles.hybridField, phoneError && styles.inputError]}>
-            <TouchableOpacity
-              style={styles.hybridCountryButton}
-              onPress={() => {
-                if (isCountryLockedForProfile) {
-                  showToast('Country is locked after setup', 'info');
-                  return;
-                }
-                setShowCountryPicker(true);
-              }}>
-              <Text style={styles.hybridCountryText} numberOfLines={1}>
-                {getCountryFlag(selectedCountry)} {countryCode}
-              </Text>
-              <Icon
-                name="chevron-down"
-                size={16}
-                color={colors.text.secondary}
-              />
-            </TouchableOpacity>
-            <View style={styles.hybridDivider} />
-
-            <TextInput
-              style={styles.hybridPhoneInput}
-              value={draftPhoneNumber}
-              onChangeText={text => {
-                setDraftPhoneNumber(text);
-                setHasPhoneEdited(true);
-                setPhoneError('');
-                setPhoneAvailable(null);
-                setPhoneStatusMessage('');
-              }}
-              placeholder="Enter phone number"
-              keyboardType="phone-pad"
-            />
-          </View>
-          {checkingPhone && (
-            <View style={styles.statusRow}>
-              <ActivityIndicator size="small" color={colors.primary} />
-              <Text style={styles.checkingText}>
-                Checking phone number...
-              </Text>
-            </View>
-          )}
-          {!checkingPhone && phoneAvailable === true && (
-            <View style={styles.statusRow}>
-              <Text style={styles.successText}>
-                ✓ Phone number available
-              </Text>
-            </View>
-          )}
-          {!checkingPhone && phoneAvailable === false && !phoneError ? (
-            <Text style={styles.errorText}>✗ {phoneStatusMessage}</Text>
-          ) : null}
-          {phoneError ? (
-            <Text style={styles.errorText}>{phoneError}</Text>
-          ) : null}
-          {!checkingPhone && phoneAvailable === false && !phoneError ? (
-            <View>
-              <TouchableOpacity
-                style={[
-                  styles.claimButton,
-                  requestingPhoneClaim && styles.claimButtonDisabled,
-                ]}
-                onPress={handleRequestThisNumber}
-                disabled={checkingPhone || requestingPhoneClaim}>
-                {requestingPhoneClaim ? (
-                  <ActivityIndicator size="small" color={colors.primary} />
-                ) : (
-                  <Text style={styles.claimButtonText}>Request This Number</Text>
-                )}
-              </TouchableOpacity>
-              <Text style={styles.claimHelperText}>
-                A request has been sent. The current owner will be asked to approve, reject, or block it when they open Savingo.
-              </Text>
-            </View>
-          ) : null}
-
-          <View style={styles.formSectionDivider} />
-
-          <Text style={styles.label}>Currency</Text>
-          <TouchableOpacity
-            style={styles.pickerButton}
-            onPress={() => setShowCurrencyPicker(true)}>
-            <Text style={styles.pickerButtonText}>
-              {draftCurrency || countryToCurrency[selectedCountry] || '₹'}
-              {'  '}
-              {getCurrencyLabel(draftCurrency || countryToCurrency[selectedCountry] || '₹')}
-            </Text>
-            <Icon
-              name="chevron-down"
-              size={18}
-              color={colors.text.secondary}
-            />
-          </TouchableOpacity>
-
-          <View style={styles.formSectionDivider} />
-
-          <Text style={styles.label}>Gender</Text>
-          <TouchableOpacity
-            style={styles.pickerButton}
-            onPress={() => setGenderModalVisible(true)}>
-            <Text style={styles.pickerButtonText}>
-              {draftGender
-                ? draftGender === 'Other'
-                  ? 'I would not prefer'
-                  : draftGender
-                : 'Select gender'}
-            </Text>
-            <Icon
-              name="chevron-down"
-              size={18}
-              color={colors.text.secondary}
-            />
-          </TouchableOpacity>
-
-          <View style={styles.formSectionDivider} />
-
-          <Text style={styles.label}>Occupation</Text>
-          <TouchableOpacity
-            style={styles.pickerButton}
-            onPress={() => setOccupationModalVisible(true)}>
-            <Text style={styles.pickerButtonText}>
-              {occupationChoice === 'manual'
-                ? manualOccupation || 'Manual'
-                : occupationChoice || 'Select Occupation (Optional)'}
-            </Text>
-            <Icon
-              name="chevron-down"
-              size={18}
-              color={colors.text.secondary}
-            />
-          </TouchableOpacity>
-          {occupationChoice === 'manual' && (
+        <SectionHeader title="Basic Details" />
+        <Card padded={false} style={styles.groupCard}>
+          <View style={styles.fieldRow}>
+            <Text style={styles.label}>Name</Text>
             <TextInput
               style={styles.input}
-              value={manualOccupation}
-              onChangeText={setManualOccupation}
-              placeholder="Enter occupation"
+              value={draftName}
+              onChangeText={setDraftName}
+              placeholder="Enter your name"
+              placeholderTextColor={colors.text.light}
             />
-          )}
-
+          </View>
           <View style={styles.formSectionDivider} />
 
-          <Text style={styles.label}>Bio</Text>
-          <TextInput
-            style={[styles.input, styles.inputBio]}
-            value={draftBio}
-            onChangeText={setDraftBio}
-            placeholder="Write something about yourself..."
-            multiline
-            maxLength={150}
+          <View style={styles.fieldRow}>
+            <Text style={styles.label}>Country & Phone Number</Text>
+            <View style={[styles.hybridField, phoneError && styles.inputError]}>
+              <TouchableOpacity
+                style={styles.hybridCountryButton}
+                onPress={() => {
+                  if (isCountryLockedForProfile) {
+                    showToast('Country is locked after setup', 'info');
+                    return;
+                  }
+                  setShowCountryPicker(true);
+                }}>
+                <Text style={styles.hybridCountryText} numberOfLines={1}>
+                  {getCountryFlag(selectedCountry)} {countryCode}
+                </Text>
+                <Icon
+                  name="chevron-down"
+                  size={16}
+                  color={colors.text.secondary}
+                />
+              </TouchableOpacity>
+              <View style={styles.hybridDivider} />
+
+              <TextInput
+                style={styles.hybridPhoneInput}
+                value={draftPhoneNumber}
+                onChangeText={text => {
+                  setDraftPhoneNumber(text);
+                  setHasPhoneEdited(true);
+                  setPhoneError('');
+                  setPhoneAvailable(null);
+                  setPhoneStatusMessage('');
+                }}
+                placeholder="Enter phone number"
+                placeholderTextColor={colors.text.light}
+                keyboardType="phone-pad"
+              />
+            </View>
+            {checkingPhone && (
+              <View style={styles.statusRow}>
+                <ActivityIndicator size="small" color={colors.primary} />
+                <Text style={styles.checkingText}>
+                  Checking phone number...
+                </Text>
+              </View>
+            )}
+            {!checkingPhone && phoneAvailable === true && (
+              <View style={styles.statusRow}>
+                <Text style={styles.successText}>
+                  ✓ Phone number available
+                </Text>
+              </View>
+            )}
+            {!checkingPhone && phoneAvailable === false && !phoneError ? (
+              <Text style={styles.errorText}>✗ {phoneStatusMessage}</Text>
+            ) : null}
+            {phoneError ? (
+              <Text style={styles.errorText}>{phoneError}</Text>
+            ) : null}
+            {!checkingPhone && phoneAvailable === false && !phoneError ? (
+              <View>
+                <TouchableOpacity
+                  style={[
+                    styles.claimButton,
+                    requestingPhoneClaim && styles.claimButtonDisabled,
+                  ]}
+                  onPress={handleRequestThisNumber}
+                  disabled={checkingPhone || requestingPhoneClaim}>
+                  {requestingPhoneClaim ? (
+                    <ActivityIndicator size="small" color={colors.primary} />
+                  ) : (
+                    <Text style={styles.claimButtonText}>Request This Number</Text>
+                  )}
+                </TouchableOpacity>
+                <Text style={styles.claimHelperText}>
+                  A request has been sent. The current owner will be asked to approve, reject, or block it when they open Savingo.
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          <View style={styles.formSectionDivider} />
+
+          <ListRow
+            icon="male-female-outline"
+            title="Gender"
+            value={genderDisplayLabel}
+            chevron
+            divider
+            onPress={() => setGenderModalVisible(true)}
           />
-          <Text style={styles.bioCharCount}>{draftBio.length}/150</Text>
-        </View>
+
+          <ListRow
+            icon="calendar-outline"
+            title="Date of birth"
+            value={dobDisplayLabel}
+            chevron
+            divider
+            onPress={() => setShowDobPicker(true)}
+          />
+
+          <ListRow
+            icon="briefcase-outline"
+            title="Occupation"
+            value={occupationDisplayLabel}
+            chevron
+            divider
+            onPress={() => setOccupationModalVisible(true)}
+          />
+          {occupationChoice === 'manual' && (
+            <View style={styles.manualInlineWrap}>
+              <TextInput
+                style={styles.input}
+                value={manualOccupation}
+                onChangeText={setManualOccupation}
+                placeholder="Enter occupation"
+                placeholderTextColor={colors.text.light}
+              />
+              <View style={styles.formSectionDivider} />
+            </View>
+          )}
+
+          <View style={styles.fieldRow}>
+            <Text style={styles.label}>Bio</Text>
+            <TextInput
+              style={[styles.input, styles.inputBio]}
+              value={draftBio}
+              onChangeText={setDraftBio}
+              placeholder="Write something about yourself..."
+              placeholderTextColor={colors.text.light}
+              multiline
+              maxLength={150}
+            />
+            <Text style={styles.bioCharCount}>{draftBio.length}/150</Text>
+          </View>
+        </Card>
+
+        <SectionHeader title="Preferences" />
+        <Card padded={false} style={styles.groupCard}>
+          <ListRow
+            icon="cash-outline"
+            title="Currency"
+            subtitle="Applies across accounts and ledger"
+            value={`${activeCurrency}  ${getCurrencyLabel(activeCurrency)}`}
+            chevron
+            onPress={() => setShowCurrencyPicker(true)}
+          />
+        </Card>
       </ScrollView>
 
-      <Modal
+      {showDobPicker && (
+        <DateTimePicker
+          value={draftDob ? new Date(draftDob) : new Date(1995, 0, 1)}
+          mode="date"
+          display="default"
+          maximumDate={new Date()}
+          onChange={(event, selectedDate) => {
+            setShowDobPicker(false);
+            if (event?.type === 'set' && selectedDate) {
+              setDraftDob(selectedDate.toISOString());
+            }
+          }}
+        />
+      )}
+
+      <AppModal
         visible={showCountryPicker}
-        transparent
         animationType="fade"
-        statusBarTranslucent
-        navigationBarTranslucent
         onRequestClose={() => setShowCountryPicker(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
@@ -915,7 +951,7 @@ const ProfileSettings = ({navigation, route}) => {
             />
           </View>
         </View>
-      </Modal>
+      </AppModal>
 
       <CurrencyPickerModal
         visible={showCurrencyPicker}
@@ -930,71 +966,63 @@ const ProfileSettings = ({navigation, route}) => {
 
       <BottomSheet
         visible={genderModalVisible}
-        onClose={() => setGenderModalVisible(false)}>
-        <Text style={styles.bottomSheetTitle}>Select Gender</Text>
-        {GENDER_OPTIONS.map(option => (
-          <TouchableOpacity
-            key={option.value}
-            style={[
-              styles.dropdownOption,
-              draftGender === option.value && styles.dropdownOptionActive,
-            ]}
-            onPress={() => {
-              setDraftGender(option.value);
-              setGenderModalVisible(false);
-            }}>
-            <Text
-              style={[
-                styles.dropdownOptionText,
-                draftGender === option.value && styles.dropdownOptionTextActive,
-              ]}>
-              {option.label}
-            </Text>
-            {draftGender === option.value && (
-              <Icon name="checkmark" size={18} color={colors.primary} />
-            )}
-          </TouchableOpacity>
-        ))}
+        onClose={() => setGenderModalVisible(false)}
+        title="Select Gender">
+        {GENDER_OPTIONS.map((option, index) => {
+          const isActive = draftGender === option.value;
+          return (
+            <ListRow
+              key={option.value}
+              title={option.label}
+              divider={index < GENDER_OPTIONS.length - 1}
+              onPress={() => {
+                setDraftGender(option.value);
+                setGenderModalVisible(false);
+              }}
+              trailing={
+                <Icon
+                  name={isActive ? 'checkmark-circle' : 'ellipse-outline'}
+                  size={22}
+                  color={isActive ? colors.primary : colors.text.light}
+                />
+              }
+            />
+          );
+        })}
       </BottomSheet>
 
       <BottomSheet
         visible={occupationModalVisible}
-        onClose={() => setOccupationModalVisible(false)}>
-        <Text style={styles.bottomSheetTitle}>Select Occupation</Text>
-        {OCCUPATION_OPTIONS.map(option => {
+        onClose={() => setOccupationModalVisible(false)}
+        title="Select Occupation">
+        {OCCUPATION_OPTIONS.map((option, index) => {
           const isSelected = occupationChoice === option.value;
           return (
-            <TouchableOpacity
+            <ListRow
               key={option.value}
-              style={[
-                styles.dropdownOption,
-                isSelected && styles.dropdownOptionActive,
-              ]}
+              title={option.label}
+              divider={index < OCCUPATION_OPTIONS.length - 1}
               onPress={() => {
                 setOccupationChoice(option.value);
                 if (option.value !== 'manual') {
                   setManualOccupation('');
                 }
                 setOccupationModalVisible(false);
-              }}>
-              <Text
-                style={[
-                  styles.dropdownOptionText,
-                  isSelected && styles.dropdownOptionTextActive,
-                ]}>
-                {option.label}
-              </Text>
-              {isSelected && (
-                <Icon name="checkmark" size={18} color={colors.primary} />
-              )}
-            </TouchableOpacity>
+              }}
+              trailing={
+                <Icon
+                  name={isSelected ? 'checkmark-circle' : 'ellipse-outline'}
+                  size={22}
+                  color={isSelected ? colors.primary : colors.text.light}
+                />
+              }
+            />
           );
         })}
       </BottomSheet>
 
-      <Modal
+      <AppModal
         visible={photoPreviewVisible}
-        transparent
         animationType="fade"
         onRequestClose={() => setPhotoPreviewVisible(false)}>
         <View style={styles.previewOverlay}>
@@ -1016,14 +1044,10 @@ const ProfileSettings = ({navigation, route}) => {
             <Icon name="close" size={18} color={colors.white} />
           </TouchableOpacity>
         </View>
-      </Modal>
+      </AppModal>
 
-      <Modal
+      <AppModal
         visible={showManualOccupationEditor}
-        transparent
-        animationType="none"
-        statusBarTranslucent
-        navigationBarTranslucent
         onShow={() => {
           setTimeout(() => {
             manualOccupationInputRef.current?.focus();
@@ -1083,7 +1107,7 @@ const ProfileSettings = ({navigation, route}) => {
             </View>
           </Animated.View>
         </View>
-      </Modal>
+      </AppModal>
     </View>
   );
 };
@@ -1121,25 +1145,26 @@ const createStyles = colors =>
       flex: 1,
     },
     scrollContent: {
-      padding: spacing.lg,
+      paddingHorizontal: spacing.md,
+      paddingTop: spacing.md,
+      paddingBottom: spacing.xxl,
+    },
+    groupCard: {
+      marginBottom: spacing.sm,
+    },
+    fieldRow: {
+      paddingTop: spacing.xs,
+    },
+    manualInlineWrap: {
       paddingTop: spacing.sm,
-      paddingBottom: spacing.xl,
     },
     profileIdentityCard: {
       flexDirection: 'row',
       alignItems: 'center',
-      backgroundColor: colors.panel,
-      borderWidth: 1,
-      borderColor: colors.border,
-      borderRadius: 18,
       paddingHorizontal: spacing.md,
-      paddingVertical: spacing.sm + 2,
-      marginBottom: spacing.lg,
-      shadowColor: colors.shadow,
-      shadowOffset: {width: 0, height: 1},
-      shadowOpacity: 0.03,
-      shadowRadius: 4,
-      elevation: 1,
+      paddingVertical: spacing.md,
+      marginBottom: spacing.sm,
+      borderRadius: radius.lg,
     },
     profileIdentityImageWrap: {
       width: 108,

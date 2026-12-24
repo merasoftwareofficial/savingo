@@ -2,7 +2,6 @@ import React from 'react';
 import {
   View,
   Text,
-  Modal,
   StyleSheet,
   TouchableOpacity,
   ActivityIndicator,
@@ -10,6 +9,8 @@ import {
 } from 'react-native';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import AppModal from './ui/AppModal';
 
 const CURRENCIES = [
   {label: 'Rupee', symbol: '\u20B9'},
@@ -40,6 +41,7 @@ const CurrencyPickerModal = ({
   isSaving = false,
 }) => {
   const {colors} = useTheme();
+  const insets = useSafeAreaInsets();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   const [selectedCurrency, setSelectedCurrency] = React.useState(
     CURRENCIES.find(c => c.symbol === currentSymbol) || CURRENCIES[0]
@@ -134,14 +136,13 @@ const CurrencyPickerModal = ({
   };
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
       animationType="fade"
       onRequestClose={onClose}>
       <View style={styles.currencyModalOverlay}>
         <TouchableOpacity style={styles.previewBackdrop} onPress={onClose} />
-        <View style={styles.currencyModalContent}>
+        <View style={[styles.currencyModalContent, {paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm)}]}>
           <Text style={styles.bottomSheetTitle}>Select Currency</Text>
           <View style={[styles.currencyPickerContainer, {height: viewHeight}]}
           >
@@ -176,7 +177,7 @@ const CurrencyPickerModal = ({
           )}
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

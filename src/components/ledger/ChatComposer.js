@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   findNodeHandle,
+  Platform,
   requireNativeComponent,
   StyleSheet,
   Text,
@@ -22,6 +23,10 @@ import {
 } from '../../services/voicePlayerManager';
 
 const NativeChatSendButton = requireNativeComponent('ChatSendButton');
+const NativeImeComposerContainer =
+  Platform.OS === 'android'
+    ? requireNativeComponent('ImeComposerContainer')
+    : AvoidSoftInputView;
 const sendGlyph = String.fromCodePoint(ioniconsGlyphs.send);
 const MAX_VOICE_DURATION_MS = 90000;
 
@@ -204,8 +209,22 @@ const ChatComposer = ({
     }
   }, [chatInputRef, conversationId, draftRef, onSendMedia, sendAllowed, showToast]);
 
+  const ComposerContainer =
+    Platform.OS === 'android' ? NativeImeComposerContainer : AvoidSoftInputView;
+  const iosAvoidProps =
+    Platform.OS === 'ios'
+      ? {
+          avoidOffset,
+          easing: 'linear',
+          showAnimationDelay: 0,
+          hideAnimationDelay: 0,
+          showAnimationDuration: 30,
+          hideAnimationDuration: 30,
+        }
+      : {};
+
   return (
-    <AvoidSoftInputView
+    <ComposerContainer
       style={[
         localStyles.wrapper,
         {
@@ -215,16 +234,11 @@ const ChatComposer = ({
         },
       ]}
       onLayout={onComposerLayout}
-      avoidOffset={avoidOffset}
-      easing="linear"
-      showAnimationDelay={0}
-      hideAnimationDelay={0}
-      showAnimationDuration={30}
-      hideAnimationDuration={30}
       onSoftInputHeightChange={onSoftInputHeightChange}
       onSoftInputShown={onSoftInputShown}
       onSoftInputHidden={onSoftInputHidden}
-      enabled>
+      enabled
+      {...iosAvoidProps}>
       {attachMenuVisible && !isRecording && (
         <View style={[localStyles.attachMenu, {backgroundColor: colors.surface, borderColor: colors.border}]}>
           <TouchableOpacity
@@ -345,7 +359,7 @@ const ChatComposer = ({
           </View>
         </View>
       )}
-    </AvoidSoftInputView>
+    </ComposerContainer>
   );
 };
 

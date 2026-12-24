@@ -57,6 +57,7 @@ const useLedgerTransactionsController = ({
     const entryType = overrides?.transactionType || 'paid';
     const noteValue = overrides?.note ?? '';
     const imageUri = String(overrides?.imageUri || '').trim();
+    const parchiiData = String(overrides?.parchiiData || '').trim();
     const amountValue = Number(overrides?.amount ?? 0);
     const overrideTransactionDate = parseEntryDateToTimestamp(
       overrides?.entryDateIso ?? overrides?.transactionDate ?? null,
@@ -73,6 +74,7 @@ const useLedgerTransactionsController = ({
       amountValue,
       noteValue,
       imageUri,
+      parchiiData,
       transactionDate: overrideTransactionDate,
       resolvedGetMode,
       contactName: getContactName(),

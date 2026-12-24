@@ -3,13 +3,13 @@ import {
   View,
   Text,
   StyleSheet,
-  Modal,
   TextInput,
   TouchableOpacity,
 } from 'react-native';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
 import {useAppAlert} from '../context/AppAlertContext';
+import AppModal from './ui/AppModal';
 
 const createStyles = colors =>
   StyleSheet.create({
@@ -148,8 +148,7 @@ const DestructiveCaptchaModal = ({
   }, [answer, captcha.left, captcha.right, invalidMessage, invalidTitle, onConfirm, themedAlert]);
 
   return (
-    <Modal
-      transparent
+    <AppModal
       visible={visible}
       animationType="fade"
       onRequestClose={handleClose}>
@@ -188,7 +187,7 @@ const DestructiveCaptchaModal = ({
           </View>
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

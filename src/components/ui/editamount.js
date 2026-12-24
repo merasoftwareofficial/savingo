@@ -1,15 +1,16 @@
 import React from 'react';
 import {
   ActivityIndicator,
-  Modal,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {fontSize, fontWeight, spacing} from '../../utils/theme';
 import {useTheme} from '../../context/ThemeContext';
+import AppModal from './AppModal';
 
 const EditAmountModal = ({
   visible,
@@ -23,14 +24,13 @@ const EditAmountModal = ({
   saveLabel = 'Save',
 }) => {
   const {colors} = useTheme();
+  const insets = useSafeAreaInsets();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
-      animationType="none"
       onRequestClose={onClose}>
-      <View style={styles.modalOverlay}>
+      <View style={[styles.modalOverlay, {paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm)}]}>
         <TouchableOpacity
           style={styles.modalBackdrop}
           activeOpacity={1}
@@ -59,7 +59,7 @@ const EditAmountModal = ({
           </TouchableOpacity>
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

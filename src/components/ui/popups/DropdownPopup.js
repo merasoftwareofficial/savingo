@@ -1,6 +1,7 @@
 import React from 'react';
-import {Animated, Modal, StyleSheet, TouchableOpacity, View} from 'react-native';
+import {Animated, StyleSheet, TouchableOpacity, View} from 'react-native';
 import {useTheme} from '../../../context/ThemeContext';
+import AppModal from '../AppModal';
 
 const DropdownPopup = ({
   visible,
@@ -8,16 +9,17 @@ const DropdownPopup = ({
   cardStyle,
   children,
   statusBarTranslucent = true,
+  navigationBarTranslucent = true,
   animationType = 'none',
 }) => {
   const {colors} = useTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
       animationType={animationType}
       statusBarTranslucent={statusBarTranslucent}
+      navigationBarTranslucent={navigationBarTranslucent}
       onRequestClose={onClose}>
       <View style={styles.root}>
         <TouchableOpacity
@@ -27,7 +29,7 @@ const DropdownPopup = ({
         />
         <Animated.View style={cardStyle}>{children}</Animated.View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

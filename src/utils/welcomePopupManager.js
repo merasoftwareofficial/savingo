@@ -9,6 +9,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 const LEGACY_SESSION_COUNT_KEY = 'welcome.sessionCount.v1';
 const LEGACY_DISMISSED_KEY = 'welcome.permanentlyDismissed.v1';
 const INTRO_SEEN_KEY = 'welcome.introSeen.v1';
+const SUPPORT_NOTE_SEEN_KEY = 'welcome.supportNoteSeen.v1';
 const DEV_NOTE_SHOWN_KEY = 'welcome.devNoteShown.v1';
 const FIRST_OPEN_AT_KEY = 'welcome.firstOpenAt.v1';
 
@@ -26,6 +27,7 @@ export async function initWelcomePopup(now = Date.now()) {
       LEGACY_SESSION_COUNT_KEY,
       LEGACY_DISMISSED_KEY,
       INTRO_SEEN_KEY,
+      SUPPORT_NOTE_SEEN_KEY,
       DEV_NOTE_SHOWN_KEY,
       FIRST_OPEN_AT_KEY,
     ]);
@@ -33,14 +35,16 @@ export async function initWelcomePopup(now = Date.now()) {
     const legacyCount = parseInt(values[LEGACY_SESSION_COUNT_KEY] || '0', 10) || 0;
     const isLegacyUser = legacyCount >= 1 || values[LEGACY_DISMISSED_KEY] === 'true';
     const introSeen = values[INTRO_SEEN_KEY] === 'true';
+    const supportNoteSeen = values[SUPPORT_NOTE_SEEN_KEY] === 'true';
     const devNoteShown = values[DEV_NOTE_SHOWN_KEY] === 'true';
 
-    if (isLegacyUser && (!introSeen || !devNoteShown)) {
+    if (isLegacyUser && (!introSeen || !supportNoteSeen || !devNoteShown)) {
       await AsyncStorage.multiSet([
         [INTRO_SEEN_KEY, 'true'],
+        [SUPPORT_NOTE_SEEN_KEY, 'true'],
         [DEV_NOTE_SHOWN_KEY, 'true'],
       ]);
-      return {kind: null};
+      return {kind: null, showSupportNote: false};
     }
 
     let firstOpenAt = Number(values[FIRST_OPEN_AT_KEY]) || 0;
@@ -50,15 +54,22 @@ export async function initWelcomePopup(now = Date.now()) {
     }
 
     if (!introSeen) {
-      return {kind: WELCOME_KIND_INTRO};
+      return {kind: WELCOME_KIND_INTRO, showSupportNote: !supportNoteSeen};
     }
     if (!devNoteShown && now - firstOpenAt >= DEV_NOTE_DELAY_MS) {
-      return {kind: WELCOME_KIND_DEV_NOTE};
+      return {kind: WELCOME_KIND_DEV_NOTE, showSupportNote: false};
     }
-    return {kind: null};
+    return {kind: null, showSupportNote: false};
   } catch {
-    return {kind: null};
+    return {kind: null, showSupportNote: false};
   }
+}
+
+/** Call when the first-time 5s support note is dismissed or auto-closes. */
+export async function markSupportNoteSeen() {
+  try {
+    await AsyncStorage.setItem(SUPPORT_NOTE_SEEN_KEY, 'true');
+  } catch {}
 }
 
 /** Call when the intro is closed (Start or Skip). */

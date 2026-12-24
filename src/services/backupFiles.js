@@ -81,3 +81,22 @@ export const formatRestoreWarning = impact => {
   }
   return base;
 };
+
+// Skip uploading a duplicate archive only when the snapshot content hash matches
+// the last backed-up hash AND Drive still holds at least one backup file.
+export const shouldSkipDuplicateBackup = ({
+  currentHash,
+  lastLocalHash,
+  latestDriveFile,
+}) => {
+  const normalizedCurrent = String(currentHash || '').trim();
+  if (!normalizedCurrent || !latestDriveFile?.id) {
+    return false;
+  }
+  const normalizedLocal = String(lastLocalHash || '').trim();
+  const driveHash = String(latestDriveFile?.appProperties?.snapshotHash || '').trim();
+  return (
+    (Boolean(normalizedLocal) && normalizedLocal === normalizedCurrent) ||
+    (Boolean(driveHash) && driveHash === normalizedCurrent)
+  );
+};

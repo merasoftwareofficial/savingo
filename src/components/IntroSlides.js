@@ -3,13 +3,13 @@ import {
   View,
   Text,
   TouchableOpacity,
-  Modal,
   Animated,
   StyleSheet,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {spacing, fontSize, fontWeight} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
+import AppModal from './ui/AppModal';
 
 // First-start intro: three short slides, big icon + one line each.
 const SLIDES = [
@@ -26,7 +26,7 @@ const SLIDES = [
   {
     icon: 'help-buoy-outline',
     title: 'Need help?',
-    text: 'Talk to us on WhatsApp: More › Help & Support.',
+    text: 'Email us anytime: More › Help & support › Email Support.',
   },
 ];
 
@@ -152,12 +152,9 @@ const IntroSlides = ({visible, onDone}) => {
   };
 
   return (
-    <Modal
-      transparent
+    <AppModal
       visible={visible}
-      animationType="none"
-      onRequestClose={onDone}
-      statusBarTranslucent>
+      onRequestClose={onDone}>
       <Animated.View style={[styles.overlay, {opacity: fadeAnim}]}>
         <Animated.View style={[styles.card, {transform: [{translateY: slideAnim}]}]}>
           {!isLast ? (
@@ -189,7 +186,7 @@ const IntroSlides = ({visible, onDone}) => {
           </TouchableOpacity>
         </Animated.View>
       </Animated.View>
-    </Modal>
+    </AppModal>
   );
 };
 

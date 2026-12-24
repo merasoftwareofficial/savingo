@@ -1,13 +1,50 @@
 import React, {useEffect, useMemo, useState} from 'react';
-import {View, Text, StyleSheet, TouchableOpacity, ScrollView, Image} from 'react-native';
-import Icon from 'react-native-vector-icons/Ionicons';
-import {spacing, fontSize, fontWeight} from '../utils/theme';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  ScrollView,
+  Image,
+  ActivityIndicator,
+} from 'react-native';
+import {spacing, fontSize, fontWeight, radius} from '../utils/theme';
 import {calculateContactBalance} from '../services/ledgerDatabase';
 import {batchSearchUsers, getUserById} from '../services/userProfileService';
 import {useTheme} from '../context/ThemeContext';
+import {useCurrencySymbol} from '../hooks/useCurrencySymbol';
+import PageHeader from '../components/ui/PageHeader';
+import Card from '../components/ui/Card';
+import ListRow from '../components/ui/ListRow';
+import SectionHeader from '../components/ui/SectionHeader';
+import MediaImagePreviewModal from '../components/ledger/MediaImagePreviewModal';
+
+const formatDob = value => {
+  if (!value) {
+    return '';
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  return date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+};
+
+const formatGender = value => {
+  const raw = String(value || '').trim();
+  if (!raw) {
+    return '';
+  }
+  return raw === 'Other' ? 'Prefer not to say' : raw;
+};
 
 const ContactProfileScreen = ({route, navigation}) => {
   const {colors} = useTheme();
+  const currencySymbol = useCurrencySymbol();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const {
     contact = {},
@@ -18,7 +55,18 @@ const ContactProfileScreen = ({route, navigation}) => {
     balance: initialBalance = null,
   } = route?.params || {};
 
-  const [bio, setBio] = useState(String(initialBio || '').trim());
+  const [profile, setProfile] = useState({
+    displayName: String(contact?.displayName || contactName || '').trim(),
+    username: String(contact?.username || '').trim(),
+    phone: String(phone || contact?.phoneNumber || contact?.mobile || '').trim(),
+    bio: String(initialBio || contact?.bio || '').trim(),
+    occupation: String(contact?.occupation || '').trim(),
+    gender: String(contact?.gender || '').trim(),
+    dob: String(contact?.dob || '').trim(),
+    photoURL: String(contact?.photoURL || contact?.thumbnailPath || '').trim(),
+  });
+  const [loadingProfile, setLoadingProfile] = useState(false);
+  const [photoPreviewVisible, setPhotoPreviewVisible] = useState(false);
   const [summary, setSummary] = useState(
     initialBalance || {
       netBalance: 0,
@@ -40,208 +88,266 @@ const ContactProfileScreen = ({route, navigation}) => {
   useEffect(() => {
     let active = true;
 
-    const resolveBio = async () => {
-      if (bio) {
+    const resolveProfile = async () => {
+      const normalizedUserId = String(userId || contact?.userId || '').trim();
+      const rawPhone = String(phone || contact?.phoneNumber || contact?.mobile || '').trim();
+      if (!normalizedUserId && !rawPhone) {
         return;
+      }
+
+      if (active) {
+        setLoadingProfile(true);
       }
       try {
         let resolved = null;
-        const normalizedUserId = String(userId || '').trim();
         if (normalizedUserId) {
           resolved = await getUserById(normalizedUserId);
         }
 
-        if (!resolved) {
-          const rawPhone = String(phone || '').trim();
-          if (rawPhone) {
-            const usersMap = await batchSearchUsers([rawPhone]);
-            const users = Object.values(usersMap || {});
-            resolved = users && users.length > 0 ? users[0] : null;
-          }
+        if (!resolved && rawPhone) {
+          const usersMap = await batchSearchUsers([rawPhone]);
+          const users = Object.values(usersMap || {});
+          resolved = users && users.length > 0 ? users[0] : null;
         }
 
-        const nextBio = String(resolved?.bio || '').trim();
-        if (active && nextBio) {
-          setBio(nextBio);
+        if (active && resolved) {
+          setProfile(prev => ({
+            displayName: String(resolved.displayName || resolved.name || prev.displayName || '').trim(),
+            username: String(resolved.username || prev.username || '').trim(),
+            phone: String(resolved.phoneNumber || resolved.mobile || prev.phone || '').trim(),
+            bio: String(resolved.bio || prev.bio || '').trim(),
+            occupation: String(resolved.occupation || prev.occupation || '').trim(),
+            gender: String(resolved.gender || prev.gender || '').trim(),
+            dob: String(resolved.dob || prev.dob || '').trim(),
+            photoURL: String(resolved.photoURL || prev.photoURL || '').trim(),
+          }));
         }
       } catch (error) {
-        console.error('Failed to resolve contact bio:', error);
+        console.error('Failed to resolve contact profile:', error);
+      } finally {
+        if (active) {
+          setLoadingProfile(false);
+        }
       }
     };
 
-    resolveBio();
+    resolveProfile();
     return () => {
       active = false;
     };
-  }, [bio, userId, phone]);
+  }, [userId, phone, contact?.userId, contact?.phoneNumber, contact?.mobile]);
 
   const totalLenDen = useMemo(
     () => Number(summary?.totalPaid || 0) + Number(summary?.totalGet || 0),
     [summary?.totalPaid, summary?.totalGet],
   );
 
-  const displayPhone = String(phone || '').trim();
-  const avatarUri = String(contact?.thumbnailPath || contact?.photoURL || '').trim();
-  const initial = (String(contactName || '?').charAt(0) || '?').toUpperCase();
+  const displayName = String(contactName || profile.displayName || 'Contact').trim();
+  const displayPhone = profile.phone;
+  const avatarUri = profile.photoURL;
+  const initial = (displayName.charAt(0) || '?').toUpperCase();
+  const formattedDob = formatDob(profile.dob);
+  const formattedGender = formatGender(profile.gender);
+
+  const infoRows = useMemo(() => {
+    const rows = [];
+    if (profile.username) {
+      rows.push({key: 'username', icon: 'at-outline', title: 'Username', value: `@${profile.username}`});
+    }
+    if (displayPhone) {
+      rows.push({key: 'phone', icon: 'call-outline', title: 'Phone', value: displayPhone});
+    }
+    if (profile.occupation) {
+      rows.push({key: 'occupation', icon: 'briefcase-outline', title: 'Occupation', value: profile.occupation});
+    }
+    if (formattedGender) {
+      rows.push({key: 'gender', icon: 'male-female-outline', title: 'Gender', value: formattedGender});
+    }
+    if (formattedDob) {
+      rows.push({key: 'dob', icon: 'calendar-outline', title: 'Date of birth', value: formattedDob});
+    }
+    return rows;
+  }, [profile.username, displayPhone, profile.occupation, formattedGender, formattedDob]);
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
-          <Icon name="chevron-back" size={22} color={colors.text.primary} />
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>Contact Profile</Text>
-        <View style={styles.headerSpacer} />
-      </View>
+      <PageHeader
+        title="Contact Profile"
+        onBackPress={() => navigation.goBack()}
+      />
 
-      <ScrollView contentContainerStyle={styles.content}>
-        <View style={styles.identityCard}>
-          <View style={styles.avatar}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}>
+        <Card style={styles.identityCard}>
+          <TouchableOpacity
+            style={styles.avatar}
+            activeOpacity={avatarUri ? 0.8 : 1}
+            disabled={!avatarUri}
+            onPress={() => setPhotoPreviewVisible(true)}>
             {avatarUri ? (
               <Image source={{uri: avatarUri}} style={styles.avatarImage} resizeMode="cover" />
             ) : (
               <Text style={styles.avatarText}>{initial}</Text>
             )}
-          </View>
-          <Text style={styles.nameText}>{contactName}</Text>
+          </TouchableOpacity>
+          <Text style={styles.nameText}>{displayName}</Text>
+          {profile.username ? (
+            <Text style={styles.usernameText}>@{profile.username}</Text>
+          ) : null}
           {displayPhone ? <Text style={styles.phoneText}>{displayPhone}</Text> : null}
-        </View>
+          {loadingProfile ? (
+            <View style={styles.loadingRow}>
+              <ActivityIndicator size="small" color={colors.primary} />
+              <Text style={styles.loadingText}>Refreshing profile...</Text>
+            </View>
+          ) : null}
+        </Card>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Bio</Text>
-          <Text style={styles.bioText}>{bio || 'No bio available'}</Text>
-        </View>
+        <SectionHeader title="About" />
+        <Card style={styles.bioCard}>
+          <Text style={profile.bio ? styles.bioText : styles.bioPlaceholder}>
+            {profile.bio || 'No bio available'}
+          </Text>
+        </Card>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Transaction Summary</Text>
-          <View style={styles.statRow}>
-            <Text style={styles.statLabel}>Total Transaction Value</Text>
-            <Text style={styles.statValue}>{totalLenDen.toLocaleString('en-IN')}</Text>
-          </View>
-          <View style={styles.statRow}>
-            <Text style={styles.statLabel}>Total Paid</Text>
-            <Text style={styles.statValue}>{Number(summary?.totalPaid || 0).toLocaleString('en-IN')}</Text>
-          </View>
-          <View style={styles.statRow}>
-            <Text style={styles.statLabel}>Total Received</Text>
-            <Text style={styles.statValue}>{Number(summary?.totalGet || 0).toLocaleString('en-IN')}</Text>
-          </View>
-          <View style={styles.statRow}>
-            <Text style={styles.statLabel}>Transactions</Text>
-            <Text style={styles.statValue}>{Number(summary?.transactionCount || 0)}</Text>
-          </View>
-        </View>
+        {infoRows.length > 0 ? (
+          <>
+            <SectionHeader title="Contact Details" />
+            <Card padded={false} style={styles.groupCard}>
+              {infoRows.map((row, index) => (
+                <ListRow
+                  key={row.key}
+                  icon={row.icon}
+                  title={row.title}
+                  value={row.value}
+                  divider={index < infoRows.length - 1}
+                />
+              ))}
+            </Card>
+          </>
+        ) : null}
+
+        <SectionHeader title="Transaction Summary" />
+        <Card padded={false} style={styles.groupCard}>
+          <ListRow
+            icon="swap-horizontal-outline"
+            title="Total Transaction Value"
+            value={`${currencySymbol} ${totalLenDen.toLocaleString('en-IN')}`}
+            divider
+          />
+          <ListRow
+            icon="arrow-up-circle-outline"
+            iconColor={colors.error}
+            title="Total Paid"
+            value={`${currencySymbol} ${Number(summary?.totalPaid || 0).toLocaleString('en-IN')}`}
+            divider
+          />
+          <ListRow
+            icon="arrow-down-circle-outline"
+            iconColor={colors.success}
+            title="Total Received"
+            value={`${currencySymbol} ${Number(summary?.totalGet || 0).toLocaleString('en-IN')}`}
+            divider
+          />
+          <ListRow
+            icon="receipt-outline"
+            title="Transactions"
+            value={String(Number(summary?.transactionCount || 0))}
+          />
+        </Card>
       </ScrollView>
+
+      <MediaImagePreviewModal
+        visible={photoPreviewVisible}
+        imageUri={avatarUri}
+        title={displayName}
+        onClose={() => setPhotoPreviewVisible(false)}
+      />
     </View>
   );
 };
 
 const createStyles = colors =>
   StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.background,
-  },
-  header: {
-    backgroundColor: colors.card,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    height: 56,
-    paddingHorizontal: spacing.md,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  backButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headerTitle: {
-    flex: 1,
-    textAlign: 'center',
-    fontSize: fontSize.regular,
-    fontWeight: fontWeight.semibold,
-    color: colors.text.primary,
-  },
-  headerSpacer: {
-    width: 32,
-  },
-  content: {
-    padding: spacing.md,
-    gap: spacing.md,
-  },
-  identityCard: {
-    backgroundColor: colors.card,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    padding: spacing.lg,
-  },
-  avatar: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    backgroundColor: colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: spacing.sm,
-    overflow: 'hidden',
-  },
-  avatarImage: {
-    width: '100%',
-    height: '100%',
-  },
-  avatarText: {
-    color: colors.onPrimary,
-    fontSize: fontSize.large,
-    fontWeight: fontWeight.bold,
-  },
-  nameText: {
-    fontSize: fontSize.large,
-    color: colors.text.primary,
-    fontWeight: fontWeight.semibold,
-  },
-  phoneText: {
-    marginTop: 4,
-    fontSize: fontSize.medium,
-    color: colors.text.secondary,
-  },
-  section: {
-    backgroundColor: colors.card,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-  },
-  sectionTitle: {
-    fontSize: fontSize.medium,
-    fontWeight: fontWeight.semibold,
-    color: colors.text.primary,
-    marginBottom: spacing.sm,
-  },
-  bioText: {
-    fontSize: fontSize.medium,
-    color: colors.text.secondary,
-    lineHeight: 20,
-  },
-  statRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: spacing.xs,
-  },
-  statLabel: {
-    fontSize: fontSize.medium,
-    color: colors.text.secondary,
-  },
-  statValue: {
-    fontSize: fontSize.medium,
-    color: colors.text.primary,
-    fontWeight: fontWeight.semibold,
-  },
-});
+    container: {
+      flex: 1,
+      backgroundColor: colors.background,
+    },
+    content: {
+      paddingHorizontal: spacing.md,
+      paddingTop: spacing.md,
+      paddingBottom: spacing.xxl,
+    },
+    identityCard: {
+      alignItems: 'center',
+      paddingVertical: spacing.lg,
+      paddingHorizontal: spacing.md,
+      borderRadius: radius.lg,
+      marginBottom: spacing.sm,
+    },
+    avatar: {
+      width: 76,
+      height: 76,
+      borderRadius: 38,
+      backgroundColor: colors.primary,
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginBottom: spacing.sm,
+      overflow: 'hidden',
+    },
+    avatarImage: {
+      width: '100%',
+      height: '100%',
+    },
+    avatarText: {
+      color: colors.onPrimary,
+      fontSize: fontSize.xlarge || 26,
+      fontWeight: fontWeight.bold,
+    },
+    nameText: {
+      fontSize: fontSize.large,
+      color: colors.text.primary,
+      fontWeight: fontWeight.semibold,
+      textAlign: 'center',
+    },
+    usernameText: {
+      marginTop: 2,
+      fontSize: fontSize.small,
+      color: colors.primary,
+      fontWeight: fontWeight.medium,
+    },
+    phoneText: {
+      marginTop: 4,
+      fontSize: fontSize.medium,
+      color: colors.text.secondary,
+    },
+    loadingRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.xs,
+      marginTop: spacing.sm,
+    },
+    loadingText: {
+      fontSize: fontSize.small,
+      color: colors.text.secondary,
+    },
+    bioCard: {
+      marginBottom: spacing.sm,
+    },
+    bioText: {
+      fontSize: fontSize.medium,
+      color: colors.text.primary,
+      lineHeight: 20,
+    },
+    bioPlaceholder: {
+      fontSize: fontSize.medium,
+      color: colors.text.light,
+      lineHeight: 20,
+    },
+    groupCard: {
+      marginBottom: spacing.sm,
+    },
+  });
 
 export default ContactProfileScreen;

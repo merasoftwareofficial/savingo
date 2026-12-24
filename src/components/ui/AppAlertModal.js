@@ -1,8 +1,9 @@
 import React, {useMemo} from 'react';
-import {Modal, StyleSheet, Text, TouchableOpacity, View} from 'react-native';
+import {StyleSheet, Text, TouchableOpacity, View} from 'react-native';
 import {useTheme} from '../../context/ThemeContext';
 import {radius, spacing, typography} from '../../utils/theme';
 import {withAlpha} from '../../utils/color';
+import AppModal from './AppModal';
 import IconCircle from './IconCircle';
 import Button from './Button';
 
@@ -57,11 +58,9 @@ const AppAlertModal = ({
   const stacked = safeActions.length > 2;
 
   return (
-    <Modal
-      transparent
+    <AppModal
       visible={Boolean(visible)}
       animationType="fade"
-      statusBarTranslucent
       onRequestClose={onRequestClose}>
       <View style={styles.overlay}>
         <TouchableOpacity
@@ -107,7 +106,7 @@ const AppAlertModal = ({
           </View>
         </View>
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

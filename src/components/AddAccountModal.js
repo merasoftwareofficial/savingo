@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Modal,
   View,
   Text,
   TextInput,
@@ -13,6 +12,8 @@ import {
   Platform,
   Dimensions,
 } from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import AppModal from './ui/AppModal';
 import Icon from 'react-native-vector-icons/Ionicons';
 import BsCashCoin from './icons/BsCashCoin';
 import {
@@ -222,18 +223,18 @@ const AddAccountModal = ({visible, onClose, onSuccess}) => {
   });
 
   // Dynamic modal container style based on keyboard visibility
+  const insets = useSafeAreaInsets();
   const modalContainerStyle = {
     ...styles.modalContainer,
+    paddingBottom: Math.max(spacing.md, insets.bottom + spacing.xs),
     maxHeight: keyboardPadding > 0
       ? height - keyboardPadding  // When keyboard is visible (no gap)
       : height * 0.8,                  // Normal state (80% of screen)
   };
 
   return (
-    <Modal
+    <AppModal
       visible={visible}
-      transparent
-      animationType="none"
       onRequestClose={onClose}>
       <View style={styles.overlay}>
         <TouchableOpacity
@@ -444,7 +445,7 @@ const AddAccountModal = ({visible, onClose, onSuccess}) => {
         </Animated.View>
 
       </View>
-    </Modal>
+    </AppModal>
   );
 };
 

@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Modal,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -8,6 +7,7 @@ import {
 } from 'react-native';
 import {useTheme} from '../context/ThemeContext';
 import {fontSize, fontWeight, spacing} from '../utils/theme';
+import AppModal from '../components/ui/AppModal';
 
 const BackupRestoreSelect = ({
   label,
@@ -58,11 +58,9 @@ const BackupRestoreSelect = ({
         </>
       )}
 
-      <Modal
+      <AppModal
         visible={open}
-        transparent
         animationType="fade"
-        statusBarTranslucent
         onRequestClose={close}>
         <View style={styles.modalRoot}>
           <TouchableOpacity
@@ -104,7 +102,7 @@ const BackupRestoreSelect = ({
             )}
           </View>
         </View>
-      </Modal>
+      </AppModal>
     </View>
   );
 };
