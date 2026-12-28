@@ -83,6 +83,16 @@ const getDB = () => {
 
 const ledgerResetListeners = new Set();
 
+const notifyLedgerResetListeners = () => {
+  ledgerResetListeners.forEach(listener => {
+    try {
+      listener();
+    } catch {
+      // Ignore reset listener errors.
+    }
+  });
+};
+
 export const registerLedgerResetListener = listener => {
   if (typeof listener !== 'function') {
     return () => {};
@@ -100,13 +110,7 @@ export const resetLedgerDatabaseConnection = () => {
   } catch (error) {
     console.warn('Failed to close ledger database handle:', error);
   } finally {
-    ledgerResetListeners.forEach(listener => {
-      try {
-        listener();
-      } catch {
-        // Ignore reset listener errors.
-      }
-    });
+    notifyLedgerResetListeners();
   }
 };
 
@@ -129,6 +133,7 @@ export const initLedgerDatabase = () => {
               source_origin_key TEXT,
               sync_tag TEXT,
               is_deleted INTEGER NOT NULL DEFAULT 0,
+              is_approved INTEGER NOT NULL DEFAULT 1,
               image_uri TEXT,
               parchii_data TEXT,
               transaction_date INTEGER NOT NULL,
@@ -212,6 +217,12 @@ export const initLedgerDatabase = () => {
           // Optional serialized Parchii itemized slip JSON.
           try {
             db.execute(`ALTER TABLE ledger_transactions ADD COLUMN parchii_data TEXT`);
+          } catch (e) {
+            // Column already exists, ignore
+          }
+
+          try {
+            db.execute(`ALTER TABLE ledger_transactions ADD COLUMN is_approved INTEGER NOT NULL DEFAULT 1`);
           } catch (e) {
             // Column already exists, ignore
           }
@@ -348,6 +359,13 @@ export const initLedgerDatabase = () => {
             // Index already exists, ignore
           }
 
+          db.execute(`
+            CREATE TABLE IF NOT EXISTS blocked_users (
+              user_id TEXT PRIMARY KEY,
+              blocked_at INTEGER NOT NULL
+            )
+          `);
+
           // Normalize legacy NULL soft-delete flags so indexed `is_deleted = 0`
           // per-contact queries match `COALESCE(is_deleted, 0) = 0` summary totals.
           try {
@@ -384,6 +402,8 @@ export const initLedgerDatabase = () => {
           const syncTag = String(metadata?.syncTag || '').trim();
           const imageUri = String(metadata?.imageUri || '').trim();
           const parchiiData = String(metadata?.parchiiData || '').trim();
+          const hasExplicitApproval = metadata?.isApproved !== undefined && metadata?.isApproved !== null;
+          const isApproved = hasExplicitApproval ? (Number(metadata.isApproved) === 0 ? 0 : 1) : 1;
           const allowUpsertByOrigin = metadata?.allowUpsertByOrigin !== false;
           const normalizedEditHistoryJson = (() => {
             const incoming = metadata?.editHistory;
@@ -449,8 +469,8 @@ export const initLedgerDatabase = () => {
           }
 
           const result = db.execute(
-            `INSERT INTO ledger_transactions (contact_record_id, amount, type, note, source_user_id, source_origin_key, sync_tag, image_uri, parchii_data, transaction_date, created_at, edit_history)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO ledger_transactions (contact_record_id, amount, type, note, source_user_id, source_origin_key, sync_tag, is_approved, image_uri, parchii_data, transaction_date, created_at, edit_history)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               String(contactRecordId),
               numAmount,
@@ -459,6 +479,7 @@ export const initLedgerDatabase = () => {
               sourceUserId || null,
               sourceOriginKey || null,
               syncTag || null,
+              isApproved,
               imageUri || null,
               parchiiData || null,
               transactionTimestamp,
@@ -496,6 +517,27 @@ export const initLedgerDatabase = () => {
           return false;
         }
       };
+
+      // Check if an active ledger transaction already exists for a canonical source_origin_key
+      export const hasLedgerTransactionByOriginKey = sourceOriginKey => {
+        const key = String(sourceOriginKey || '').trim();
+        if (!key) {
+          return false;
+        }
+        try {
+          const db = getDB();
+          const result = db.execute(
+            `SELECT 1 FROM ledger_transactions
+             WHERE source_origin_key = ? AND COALESCE(is_deleted, 0) = 0
+             LIMIT 1`,
+            [key],
+          );
+          return (result.rows?._array || []).length > 0;
+        } catch (error) {
+          console.error('Failed to check ledger transaction origin key:', error);
+          return false;
+        }
+      };
       
       // Get all transactions for a specific contact
       export const getTransactionsByContact = contactRecordId => {
@@ -514,6 +556,23 @@ export const initLedgerDatabase = () => {
           return [];
         }
       };
+
+      export const getContactBalanceRows = contactRecordId => {
+        try {
+          const database = getDB();
+          const result = database.execute(
+            `SELECT id, amount, type, is_deleted, is_approved
+             FROM ledger_transactions
+             WHERE contact_record_id = ?
+             ORDER BY transaction_date ASC, id ASC`,
+            [String(contactRecordId)],
+          );
+          return result.rows?._array || [];
+        } catch (error) {
+          console.error('Failed to get contact balance rows:', error);
+          return [];
+        }
+      };
       
       // Calculate net balance for a contact
       // Positive balance = Contact owes you (you paid more than received)
@@ -527,7 +586,7 @@ export const initLedgerDatabase = () => {
               SUM(CASE WHEN type = 'get' THEN amount ELSE 0 END) AS total_get,
               COUNT(*) AS transaction_count
             FROM ledger_transactions
-            WHERE contact_record_id = ? AND is_deleted = 0`,
+            WHERE contact_record_id = ? AND is_deleted = 0 AND COALESCE(is_approved, 1) = 1`,
             [String(contactRecordId)],
           );
           const row = result.rows?._array?.[0] || {};
@@ -563,7 +622,7 @@ export const initLedgerDatabase = () => {
               SUM(CASE WHEN type = 'get' THEN amount ELSE 0 END) as total_get,
               COUNT(*) as transaction_count
             FROM ledger_transactions
-            WHERE is_deleted = 0
+            WHERE is_deleted = 0 AND COALESCE(is_approved, 1) = 1
             GROUP BY contact_record_id
           `);
       
@@ -665,6 +724,27 @@ export const initLedgerDatabase = () => {
           return {success: true};
         } catch (error) {
           console.warn('Failed to update ledger transaction parchii_data:', error);
+          return {success: false};
+        }
+      };
+
+      export const approveLedgerTransaction = (transactionId, parchiiData = null) => {
+        const numericId = Number(transactionId);
+        if (!Number.isFinite(numericId) || numericId <= 0) {
+          return {success: false};
+        }
+        try {
+          const db = getDB();
+          const hasData = parchiiData !== null && parchiiData !== undefined;
+          db.execute(
+            `UPDATE ledger_transactions
+             SET is_approved = 1, parchii_data = COALESCE(?, parchii_data)
+             WHERE id = ? AND COALESCE(is_deleted, 0) = 0`,
+            [hasData ? String(parchiiData) : null, numericId],
+          );
+          return {success: true};
+        } catch (error) {
+          console.warn('Failed to approve ledger transaction:', error);
           return {success: false};
         }
       };
@@ -910,6 +990,10 @@ export const initLedgerDatabase = () => {
 
           db.execute('DELETE FROM parchii_item_catalog');
 
+          db.execute('DELETE FROM blocked_users');
+
+          notifyLedgerResetListeners();
+
           console.log('All ledger data cleared successfully.');
       
           return {success: true};
@@ -941,6 +1025,30 @@ export const initLedgerDatabase = () => {
           return rows.length > 0 ? rows[0] : null;
         } catch (error) {
           console.error('Failed to get transaction:', error);
+          return null;
+        }
+      };
+
+      export const getTransactionByOriginKey = (contactRecordId, originKey) => {
+        const cleanContactId = String(contactRecordId || '').trim();
+        const cleanOriginKey = String(originKey || '').trim();
+        if (!cleanContactId || !cleanOriginKey) {
+          return null;
+        }
+        try {
+          const db = getDB();
+          const result = db.execute(
+            `SELECT * FROM ledger_transactions
+             WHERE contact_record_id = ?
+               AND (source_origin_key = ? OR source_origin_key = ?)
+             ORDER BY id DESC
+             LIMIT 1`,
+            [cleanContactId, cleanOriginKey, `mirror:${cleanOriginKey}`],
+          );
+          const rows = result.rows?._array || [];
+          return rows.length > 0 ? rows[0] : null;
+        } catch (error) {
+          console.error('Failed to get transaction by origin key:', error);
           return null;
         }
       };
@@ -1027,7 +1135,7 @@ export const initLedgerDatabase = () => {
               SUM(CASE WHEN type = 'paid' THEN amount ELSE 0 END) as total_paid,
               SUM(CASE WHEN type = 'get' THEN amount ELSE 0 END) as total_get
             FROM ledger_transactions
-            WHERE COALESCE(is_deleted, 0) = 0
+            WHERE COALESCE(is_deleted, 0) = 0 AND COALESCE(is_approved, 1) = 1
           `);
       
           const rows = result.rows?._array || [];
@@ -1217,65 +1325,6 @@ export const getDistinctContactRecordIds = () => {
         }
       };
 
-      // Get unified timeline: transactions + messages merged chronologically.
-      // Limit is optional; omit it when the full local history should stay visible.
-      export const getUnifiedTimeline = (contactRecordId, messages = [], limit = null, offset = 0) => {
-        try {
-          const db = getDB();
-
-          const safeLimit = Number(limit);
-          const shouldLimit = Number.isFinite(safeLimit) && safeLimit > 0;
-          
-          const txQuery = shouldLimit
-            ? `SELECT * FROM ledger_transactions
-               WHERE contact_record_id = ?
-               ORDER BY transaction_date DESC LIMIT ?`
-            : `SELECT * FROM ledger_transactions
-               WHERE contact_record_id = ?
-               ORDER BY transaction_date ASC`;
-          
-          const txParams = shouldLimit ? [String(contactRecordId), safeLimit] : [String(contactRecordId)];
-          const result = db.execute(txQuery, txParams);
-
-          const transactionRows = result.rows?._array || [];
-
-          const transactionItems = transactionRows.map(transaction => ({
-            id: `txn-${transaction.id}`,
-            type: 'transaction',
-            timestamp: transaction.transaction_date,
-            data: transaction,
-          }));
-
-          const messageItems = (messages || []).map(message => ({
-            id: `msg-${message.message_id || message.id}`,
-            type: 'message',
-            timestamp: message.timestamp,
-            data: message,
-          })).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-
-          const safeOffset = Math.max(0, Number(offset) || 0);
-          const pagedMessageItems =
-            shouldLimit
-              ? (() => {
-                  const messageEndIndex = Math.max(0, messageItems.length - safeOffset);
-                  const messageStartIndex = Math.max(
-                    0,
-                    messageEndIndex - Math.floor(safeLimit),
-                  );
-                  return messageItems.slice(messageStartIndex, messageEndIndex);
-                })()
-              : messageItems;
-
-          const merged = [...transactionItems, ...pagedMessageItems];
-          merged.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-
-          return merged;
-        } catch (error) {
-          console.error('Failed to get unified timeline:', error);
-          return [];
-        }
-      };
-
 // ---- Ledger list rows (ledger_contacts). Business rules: ledgerContactStore.js ----
 
 const parseContactRow = row => {
@@ -1383,8 +1432,16 @@ export const writeLedgerContactPinOrder = recordIds => {
   }
 };
 
-export const readLedgerMeta = key =>
-  getDB().execute('SELECT value FROM ledger_meta WHERE key = ?', [key]).rows?._array?.[0]?.value ?? null;
+export const readLedgerMeta = key => {
+  try {
+    return getDB().execute('SELECT value FROM ledger_meta WHERE key = ?', [key]).rows?._array?.[0]?.value ?? null;
+  } catch (error) {
+    if (/no such table/i.test(String(error?.message || error))) {
+      isLedgerDbInitialized = false;
+    }
+    throw error;
+  }
+};
 
 export const writeLedgerMeta = (key, value) => {
   getDB().execute(
@@ -1496,5 +1553,62 @@ export const deleteParchiiCatalogItem = itemKey => {
     getDB().execute('DELETE FROM parchii_item_catalog WHERE item_key = ?', [normalized]);
   } catch (error) {
     console.warn('Failed to delete Parchii catalog item:', error);
+  }
+};
+
+export const getBlockedUserIds = () => {
+  try {
+    const rows = getDB().execute('SELECT user_id FROM blocked_users').rows?._array || [];
+    return rows.map(row => String(row.user_id || '').trim()).filter(Boolean);
+  } catch (error) {
+    console.warn('Failed to read blocked users:', error);
+    return [];
+  }
+};
+
+export const setUserBlockedLocal = (userId, blocked) => {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) {
+    return false;
+  }
+  const database = getDB();
+  if (blocked) {
+    database.execute(
+      `INSERT INTO blocked_users (user_id, blocked_at)
+       VALUES (?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET blocked_at = excluded.blocked_at`,
+      [cleanId, Date.now()],
+    );
+  } else {
+    database.execute('DELETE FROM blocked_users WHERE user_id = ?', [cleanId]);
+  }
+  return true;
+};
+
+export const replaceBlockedUsersLocal = (userIds = []) => {
+  const cleanIds = Array.from(
+    new Set(
+      (Array.isArray(userIds) ? userIds : [])
+        .map(id => String(id || '').trim())
+        .filter(Boolean),
+    ),
+  );
+  const database = getDB();
+  const now = Date.now();
+  database.execute('BEGIN IMMEDIATE TRANSACTION');
+  try {
+    database.execute('DELETE FROM blocked_users');
+    cleanIds.forEach(id => {
+      database.execute(
+        'INSERT INTO blocked_users (user_id, blocked_at) VALUES (?, ?)',
+        [id, now],
+      );
+    });
+    database.execute('COMMIT');
+    return true;
+  } catch (error) {
+    database.execute('ROLLBACK');
+    console.warn('Failed to sync blocked users locally:', error);
+    return false;
   }
 };

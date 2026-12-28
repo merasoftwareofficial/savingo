@@ -1,15 +1,22 @@
 import React, {useCallback, useEffect, useRef} from 'react';
 import {Text, Animated, StyleSheet, PanResponder} from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {darkColors, lightColors, radius, spacing, typography} from '../utils/theme';
 import {useTheme} from '../context/ThemeContext';
 
 const SWIPE_DISMISS_DISTANCE = 80;
 
-// Snackbar: slides up above the tab bar, inverse surface, swipe sideways to dismiss.
-const Toast = ({message, type = 'success', duration = 2000, onDismiss}) => {
+// Snackbar: slides cleanly above action bars/tab bar, or at the top when a modal/keyboard is open.
+const Toast = ({message, type = 'success', duration = 2000, inTopSlot = false, onDismiss}) => {
   const {colors, isDark} = useTheme();
-  const styles = React.useMemo(() => createStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();
+  const topOffset = Math.max((insets?.top || 0) + 12, 48);
+  const bottomOffset = Math.max(148, (insets?.bottom || 0) + 144);
+  const styles = React.useMemo(
+    () => createStyles(colors, {inTopSlot, topOffset, bottomOffset}),
+    [colors, inTopSlot, topOffset, bottomOffset],
+  );
   const enter = useRef(new Animated.Value(0)).current;
   const dragX = useRef(new Animated.Value(0)).current;
   const dismissedRef = useRef(false);
@@ -25,8 +32,8 @@ const Toast = ({message, type = 'success', duration = 2000, onDismiss}) => {
       toValue: 0,
       duration: 200,
       useNativeDriver: true,
-    }).start(() => onDismiss?.());
-  }, [enter, onDismiss]);
+    }).start(() => onDismissRef.current?.());
+  }, [enter]);
 
   const panResponder = useRef(
     PanResponder.create({
@@ -83,7 +90,12 @@ const Toast = ({message, type = 'success', duration = 2000, onDismiss}) => {
         {
           opacity: enter,
           transform: [
-            {translateY: enter.interpolate({inputRange: [0, 1], outputRange: [40, 0]})},
+            {
+              translateY: enter.interpolate({
+                inputRange: [0, 1],
+                outputRange: [inTopSlot ? -40 : 40, 0],
+              }),
+            },
             {translateX: dragX},
           ],
         },
@@ -96,11 +108,12 @@ const Toast = ({message, type = 'success', duration = 2000, onDismiss}) => {
   );
 };
 
-const createStyles = colors => StyleSheet.create({
-  toast: {
-    position: 'absolute',
-    bottom: 112,
-    left: spacing.md,
+const createStyles = (colors, {inTopSlot = false, topOffset = 48, bottomOffset = 148} = {}) =>
+  StyleSheet.create({
+    toast: {
+      position: 'absolute',
+      ...(inTopSlot ? {top: topOffset} : {bottom: bottomOffset}),
+      left: spacing.md,
     right: spacing.md,
     borderRadius: radius.lg,
     paddingVertical: spacing.sm + 4,

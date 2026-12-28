@@ -1,18 +1,16 @@
 import {useCallback, useEffect, useRef} from 'react';
 import {AppState, InteractionManager} from 'react-native';
 import {useFocusEffect} from '@react-navigation/native';
-import {
-  clearCurrentOpenConversation,
-  setConversationScreenFocused,
-  setCurrentOpenConversation,
-} from '../utils/conversationState';
 import {clearActiveConversation, setActiveConversation} from '../services/chatSystem';
 
+/**
+ * Single source of truth for tracking whether this conversation screen is actively
+ * visible/focused (used by incoming push/notification & read-receipt routing) and
+ * triggering deferred post-transition sync when the screen gains focus or resumes.
+ */
 const useLedgerConversationFocus = ({
-  navigation,
   conversationId,
   contactRecordId,
-  restoredTabBarStyle,
   isScreenFocusedRef,
   onScreenFocusSync,
 }) => {
@@ -20,71 +18,48 @@ const useLedgerConversationFocus = ({
   const conversationIdRef = useRef(conversationId);
   const contactRecordIdRef = useRef(contactRecordId);
 
-  useEffect(() => {
-    onScreenFocusSyncRef.current = onScreenFocusSync;
-  }, [onScreenFocusSync]);
-
-  useEffect(() => {
-    conversationIdRef.current = conversationId;
-    contactRecordIdRef.current = contactRecordId;
-  }, [conversationId, contactRecordId]);
+  onScreenFocusSyncRef.current = onScreenFocusSync;
+  conversationIdRef.current = conversationId;
+  contactRecordIdRef.current = contactRecordId;
 
   useFocusEffect(
     useCallback(() => {
-      const parent = navigation.getParent();
-      let deferredSyncTimer = null;
+      if (isScreenFocusedRef) {
+        isScreenFocusedRef.current = true;
+      }
 
-      if (isScreenFocusedRef) isScreenFocusedRef.current = true;
-      const appStateSubscription = AppState.addEventListener('change', state => {
+      const publishActiveState = visible => {
         setActiveConversation({
           conversationId: conversationIdRef.current,
           contactRecordId: contactRecordIdRef.current,
           focused: true,
-          visible: state === 'active',
-        });
-        if (state === 'active') onScreenFocusSyncRef.current?.();
-      });
-
-      setConversationScreenFocused(true);
-      setActiveConversation({
-        conversationId: conversationIdRef.current,
-        contactRecordId: contactRecordIdRef.current,
-        focused: true,
-        visible: AppState.currentState === 'active',
-      });
-      if (conversationIdRef.current) {
-        setCurrentOpenConversation(conversationIdRef.current);
-      }
-
-      const applyHide = () => {
-        parent?.setOptions({
-          tabBarStyle: {display: 'none'},
+          visible,
         });
       };
 
-      const hideTask = InteractionManager.runAfterInteractions(applyHide);
+      publishActiveState(AppState.currentState === 'active');
+
+      const appStateSubscription = AppState.addEventListener('change', state => {
+        const isActive = state === 'active';
+        publishActiveState(isActive);
+        if (isActive) {
+          onScreenFocusSyncRef.current?.('app-active');
+        }
+      });
+
       const syncTask = InteractionManager.runAfterInteractions(() => {
-        deferredSyncTimer = setTimeout(() => {
-          onScreenFocusSyncRef.current?.();
-        }, 180);
+        onScreenFocusSyncRef.current?.('screen-focus');
       });
 
       return () => {
-        if (isScreenFocusedRef) isScreenFocusedRef.current = false;
-        appStateSubscription.remove();
-        hideTask.cancel();
-        syncTask.cancel();
-        if (deferredSyncTimer) {
-          clearTimeout(deferredSyncTimer);
+        if (isScreenFocusedRef) {
+          isScreenFocusedRef.current = false;
         }
-        setConversationScreenFocused(false);
-        clearCurrentOpenConversation();
+        appStateSubscription.remove();
+        syncTask.cancel();
         clearActiveConversation();
-        parent?.setOptions({
-          tabBarStyle: restoredTabBarStyle,
-        });
       };
-    }, [navigation, restoredTabBarStyle, isScreenFocusedRef]),
+    }, [isScreenFocusedRef]),
   );
 
   useEffect(() => {
@@ -95,10 +70,6 @@ const useLedgerConversationFocus = ({
         focused: true,
         visible: AppState.currentState === 'active',
       });
-      if (conversationId) {
-        setCurrentOpenConversation(conversationId);
-      }
-      setConversationScreenFocused(true);
     }
   }, [conversationId, contactRecordId, isScreenFocusedRef]);
 };

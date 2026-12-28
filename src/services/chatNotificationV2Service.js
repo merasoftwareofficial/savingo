@@ -177,6 +177,115 @@ export const clearChatThreadNotificationState = async conversationId => {
   }
 };
 
+const displayChatThreadNotification = async ({
+  conversationId,
+  senderId,
+  senderPhone,
+  senderName,
+  senderPhotoURL,
+  contactRecordId,
+  messageId,
+  body,
+  nextMessages,
+  logPrefix,
+  logExtra = {},
+}) => {
+  const notificationId = buildChatThreadNotificationId(conversationId);
+  const permission = await ensureNotificationPermission();
+  if (!permission.granted) {
+    logChatNotif(`${logPrefix}-render-skip-permission`, {
+      conversationId,
+      notificationId,
+      status: permission.status,
+      source: permission.source,
+    });
+    return;
+  }
+
+  const channelId = await ensureChatNotificationChannel();
+  if (Platform.OS === 'android') {
+    try {
+      const isBlocked = await notifee.isChannelBlocked(channelId);
+      if (isBlocked) {
+        logChatNotif(`${logPrefix}-render-skip-channel-blocked`, {
+          conversationId,
+          notificationId,
+          channelId,
+        });
+        return;
+      }
+    } catch (channelError) {
+      console.error('[CHAT_NOTIF_V2] channel blocked check failed:', channelError);
+    }
+  }
+
+  const styleMessages = toMessagingStyleMessages(nextMessages);
+  const notificationStyle =
+    styleMessages.length > 1
+      ? {
+          type: AndroidStyle.INBOX,
+          title: senderName,
+          lines: styleMessages.map(item =>
+            item.person?.name === 'You' ? `You: ${item.text}` : item.text,
+          ),
+        }
+      : {
+          type: AndroidStyle.BIGTEXT,
+          title: senderName,
+          text: body,
+        };
+  try {
+    await notifee.displayNotification({
+      id: notificationId,
+      title: senderName,
+      body,
+      data: buildNotificationData({
+        conversationId,
+        senderId,
+        senderPhone,
+        senderName,
+        senderPhotoURL,
+        contactRecordId,
+        messageId,
+        notificationId,
+      }),
+      android: {
+        channelId,
+        smallIcon: 'ic_launcher',
+        ...(senderPhotoURL
+          ? {largeIcon: senderPhotoURL, circularLargeIcon: true}
+          : {}),
+        category: AndroidCategory.MESSAGE,
+        importance: AndroidImportance.HIGH,
+        pressAction: {
+          id: 'chat_open',
+          launchActivity: 'default',
+        },
+        actions: [
+          {
+            title: 'Reply',
+            pressAction: {id: 'chat_reply'},
+            input: true,
+          },
+          {
+            title: 'Mark as read',
+            pressAction: {id: 'chat_mark_read'},
+          },
+        ],
+        style: notificationStyle,
+      },
+    });
+    logChatNotif(`${logPrefix}-render-success`, {
+      conversationId,
+      notificationId,
+      styleMessageCount: styleMessages.length,
+      ...logExtra,
+    });
+  } catch (displayError) {
+    console.error(`[CHAT_NOTIF_V2] ${logPrefix} display failed:`, displayError);
+  }
+};
+
 export const upsertIncomingChatThreadNotification = async payload => {
   const conversationId = normalizeText(payload?.conversationId);
   if (!conversationId) {
@@ -221,93 +330,23 @@ export const upsertIncomingChatThreadNotification = async payload => {
     notificationId,
     messageId,
     unreadCount,
+    senderName,
+    hasPhoto: Boolean(senderPhotoURL),
   });
 
-  const permission = await ensureNotificationPermission();
-  if (!permission.granted) {
-    logChatNotif('incoming-render-skip-permission', {
-      conversationId,
-      notificationId,
-      status: permission.status,
-      source: permission.source,
-    });
-    return;
-  }
-
-  const channelId = await ensureChatNotificationChannel();
-  if (Platform.OS === 'android') {
-    try {
-      const isBlocked = await notifee.isChannelBlocked(channelId);
-      if (isBlocked) {
-        logChatNotif('incoming-render-skip-channel-blocked', {
-          conversationId,
-          notificationId,
-          channelId,
-        });
-        return;
-      }
-    } catch (channelError) {
-      console.error('[CHAT_NOTIF_V2] channel blocked check failed:', channelError);
-    }
-  }
-
-  try {
-    await notifee.displayNotification({
-      id: notificationId,
-      title: senderName,
-      body: unreadCount > 1 ? `${messageText} (${unreadCount} unread)` : messageText,
-      data: buildNotificationData({
-        conversationId,
-        senderId,
-        senderPhone: normalizeText(payload?.senderPhone),
-        senderName,
-        senderPhotoURL,
-        contactRecordId,
-        messageId,
-        notificationId,
-      }),
-      android: {
-        channelId,
-        smallIcon: 'ic_launcher',
-        ...(senderPhotoURL ? {largeIcon: senderPhotoURL} : {}),
-        category: AndroidCategory.MESSAGE,
-        importance: AndroidImportance.HIGH,
-        pressAction: {
-          id: 'chat_open',
-          launchActivity: 'default',
-        },
-        actions: [
-          {
-            title: 'Reply',
-            pressAction: {id: 'chat_reply'},
-            input: true,
-          },
-          {
-            title: 'Mark as read',
-            pressAction: {id: 'chat_mark_read'},
-          },
-        ],
-        style: {
-          type: AndroidStyle.MESSAGING,
-          person: {
-            name: senderName,
-            ...(senderPhotoURL ? {icon: senderPhotoURL} : {}),
-          },
-          messages: toMessagingStyleMessages(nextMessages),
-          conversationTitle: senderName,
-          groupConversation: false,
-        },
-      },
-    });
-    logChatNotif('incoming-render-success', {
-      conversationId,
-      notificationId,
-      unreadCount,
-      styleMessageCount: nextMessages.slice(-MAX_STYLE_MESSAGES).length,
-    });
-  } catch (displayError) {
-    console.error('[CHAT_NOTIF_V2] incoming display failed:', displayError);
-  }
+  await displayChatThreadNotification({
+    conversationId,
+    senderId,
+    senderPhone: normalizeText(payload?.senderPhone),
+    senderName,
+    senderPhotoURL,
+    contactRecordId,
+    messageId,
+    body: unreadCount > 1 ? `${messageText} (${unreadCount} unread)` : messageText,
+    nextMessages,
+    logPrefix: 'incoming',
+    logExtra: {unreadCount},
+  });
 };
 
 export const appendOutgoingReplyToThreadNotification = async payload => {
@@ -329,75 +368,19 @@ export const appendOutgoingReplyToThreadNotification = async payload => {
   });
   await writeThreadMessages(conversationId, nextMessages);
 
-  const senderName = normalizeText(payload?.senderName) || 'Chat';
+  const senderName = normalizeText(payload?.senderName) || 'Contact';
   const senderPhotoURL = normalizeText(payload?.senderPhotoURL);
-  const notificationId = buildChatThreadNotificationId(conversationId);
-  const permission = await ensureNotificationPermission();
-  if (!permission.granted) {
-    logChatNotif('reply-render-skip-permission', {
-      conversationId,
-      notificationId,
-      status: permission.status,
-      source: permission.source,
-    });
-    return;
-  }
-  const channelId = await ensureChatNotificationChannel();
 
-  try {
-    await notifee.displayNotification({
-      id: notificationId,
-      title: senderName,
-      body: messageText,
-      data: buildNotificationData({
-        conversationId,
-        senderId: normalizeText(payload?.senderId),
-        senderPhone: normalizeText(payload?.senderPhone),
-        senderName,
-        senderPhotoURL,
-        contactRecordId: normalizeText(payload?.contactRecordId),
-        messageId: normalizeText(payload?.messageId),
-        notificationId,
-      }),
-      android: {
-        channelId,
-        smallIcon: 'ic_launcher',
-        ...(senderPhotoURL ? {largeIcon: senderPhotoURL} : {}),
-        category: AndroidCategory.MESSAGE,
-        importance: AndroidImportance.HIGH,
-        pressAction: {
-          id: 'chat_open',
-          launchActivity: 'default',
-        },
-        actions: [
-          {
-            title: 'Reply',
-            pressAction: {id: 'chat_reply'},
-            input: true,
-          },
-          {
-            title: 'Mark as read',
-            pressAction: {id: 'chat_mark_read'},
-          },
-        ],
-        style: {
-          type: AndroidStyle.MESSAGING,
-          person: {
-            name: senderName,
-            ...(senderPhotoURL ? {icon: senderPhotoURL} : {}),
-          },
-          messages: toMessagingStyleMessages(nextMessages),
-          conversationTitle: senderName,
-          groupConversation: false,
-        },
-      },
-    });
-    logChatNotif('reply-render-success', {
-      conversationId,
-      notificationId,
-      styleMessageCount: nextMessages.slice(-MAX_STYLE_MESSAGES).length,
-    });
-  } catch (displayError) {
-    console.error('[CHAT_NOTIF_V2] reply display failed:', displayError);
-  }
+  await displayChatThreadNotification({
+    conversationId,
+    senderId: normalizeText(payload?.senderId),
+    senderPhone: normalizeText(payload?.senderPhone),
+    senderName,
+    senderPhotoURL,
+    contactRecordId: normalizeText(payload?.contactRecordId),
+    messageId: normalizeText(payload?.messageId),
+    body: messageText,
+    nextMessages,
+    logPrefix: 'reply',
+  });
 };

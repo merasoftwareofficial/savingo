@@ -4,6 +4,7 @@ import {AppState} from 'react-native';
 import {deliveryFetch, deliveryRetryDelay} from './deliveryTransport';
 import {getAuthToken} from '../utils/tokenManager';
 import {guessMimeTypeFromPath, uploadMediaBlob} from './mediaStorageService';
+import {isUserBlocked} from './blockedUserService';
 
 const API_URL = 'https://account-android-app-backend.vercel.app/api';
 const LEDGER_SYNC_QUEUE_KEY = 'ledgerSyncQueue:v1';
@@ -123,6 +124,10 @@ const deliverQueuedEvent = item => {
         await mutateQueue(queue => ({next: queue.filter(entry => queueKey(entry) !== key)}));
         return {ok: false, sent: false, delivered: false, queued: false, skipped: true, reason: 'sync_disabled'};
       }
+      if (isUserBlocked(current.peerUserId)) {
+        await mutateQueue(queue => ({next: queue.filter(entry => queueKey(entry) !== key)}));
+        return {ok: false, sent: false, delivered: false, queued: false, skipped: true, reason: 'user_blocked'};
+      }
       let eventToSend = current;
       if (current.imageUri && !current.mediaId) {
         const mediaId = `ledger_img_${current.sourceUserId}_${current.originTxnId}`;
@@ -152,6 +157,7 @@ const deliverQueuedEvent = item => {
       const errMessage = String(err?.message || err || 'Ledger sync failed');
       const isPermanent =
         errStatus === 400 ||
+        errStatus === 403 ||
         errStatus === 404 ||
         errMessage.includes('Local media file missing');
       const MAX_LEDGER_SYNC_RETRIES = 12;

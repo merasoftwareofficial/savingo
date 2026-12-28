@@ -218,6 +218,8 @@ const ProfileSettings = ({navigation, route}) => {
   const [showManualOccupationEditor, setShowManualOccupationEditor] = React.useState(false);
   const manualEditorAnim = React.useRef(new Animated.Value(0)).current;
   const manualEditorKeyboardOffset = React.useRef(new Animated.Value(0)).current;
+  const scrollViewRef = React.useRef(null);
+  const [keyboardHeight, setKeyboardHeight] = React.useState(0);
   const googlePhotoRefreshPendingRef = React.useRef(false);
   const appStateRef = React.useRef(AppState.currentState);
   const saveInProgressRef = React.useRef(false);
@@ -232,6 +234,22 @@ const ProfileSettings = ({navigation, route}) => {
     () => normalizeImageUri(draftPhoto),
     [draftPhoto],
   );
+
+  React.useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, event => {
+      const nextHeight = Number(event?.endCoordinates?.height || 0);
+      setKeyboardHeight(nextHeight > 0 ? nextHeight : 0);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   React.useEffect(() => {
     const dialCode = getCountryDialCode(selectedCountry);
@@ -686,8 +704,12 @@ const ProfileSettings = ({navigation, route}) => {
       />
 
       <ScrollView
+        ref={scrollViewRef}
         style={styles.scrollView}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          keyboardHeight > 0 && {paddingBottom: keyboardHeight + spacing.xl},
+        ]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}>
         <Card style={styles.profileIdentityCard}>
@@ -876,6 +898,11 @@ const ProfileSettings = ({navigation, route}) => {
               placeholderTextColor={colors.text.light}
               multiline
               maxLength={150}
+              onFocus={() => {
+                setTimeout(() => {
+                  scrollViewRef.current?.scrollToEnd({animated: true});
+                }, 120);
+              }}
             />
             <Text style={styles.bioCharCount}>{draftBio.length}/150</Text>
           </View>

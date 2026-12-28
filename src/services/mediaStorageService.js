@@ -137,6 +137,11 @@ export const saveLocalImage = async (
   const fileName = `${prefix}_${uniqueSuffix}.${extension}`;
   const destination = `${targetDir}/${fileName}`;
   await RNFS.copyFile(sourcePath, destination);
+  const copiedStat = await RNFS.stat(destination).catch(() => null);
+  if (!Number(copiedStat?.size)) {
+    await RNFS.unlink(destination).catch(() => {});
+    throw new Error('Selected photo could not be read');
+  }
   markMediaAvailability(destination, true);
   return `${cleanFolder}/${fileName}`;
 };
@@ -202,6 +207,8 @@ const mimeToExtension = (mimeType, fallback = 'jpg') => {
   return fallback;
 };
 
+const MAX_UPLOAD_MEDIA_BYTES = 1200 * 1024;
+
 export const uploadMediaBlob = async ({
   mediaId,
   storedPath,
@@ -217,6 +224,16 @@ export const uploadMediaBlob = async ({
   const exists = await RNFS.exists(absPath);
   if (!exists) {
     throw new Error('Local media file missing');
+  }
+  const fileStat = await RNFS.stat(absPath).catch(() => null);
+  const fileSize = Number(fileStat?.size) || 0;
+  if (fileSize <= 0) {
+    throw new Error('Local media file is empty');
+  }
+  if (fileSize > MAX_UPLOAD_MEDIA_BYTES) {
+    const err = new Error('Photo size exceeds upload limit');
+    err.status = 413;
+    throw err;
   }
   const token = await getAuthToken();
   if (!token) {
@@ -259,6 +276,29 @@ export const uploadMediaBlob = async ({
 
 const inFlightMediaDownloads = new Map();
 
+export const ackMediaBlob = async mediaId => {
+  const cleanMediaId = String(mediaId || '').trim();
+  if (!cleanMediaId) {
+    return false;
+  }
+  try {
+    const token = await getAuthToken();
+    if (!token) {
+      return false;
+    }
+    const response = await fetch(
+      `${API_URL}/media/${encodeURIComponent(cleanMediaId)}/ack`,
+      {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${token}`},
+      },
+    );
+    return response.ok;
+  } catch {
+    return false;
+  }
+};
+
 export const downloadAndSaveMediaBlob = async ({
   mediaId,
   mimeType = 'image/jpeg',
@@ -283,30 +323,39 @@ export const downloadAndSaveMediaBlob = async ({
     const safeId = cleanMediaId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const fileName = `${prefix}_${safeId}.${ext}`;
     const destination = `${targetDir}/${fileName}`;
+    const tempDestination = `${destination}.tmp`;
     const relativePath = `${cleanFolder}/${fileName}`;
 
-    if (!(await RNFS.exists(destination))) {
+    let hasValidExisting = false;
+    if (await RNFS.exists(destination)) {
+      const existingStat = await RNFS.stat(destination).catch(() => null);
+      if (Number(existingStat?.size) > 0) {
+        hasValidExisting = true;
+      } else {
+        await RNFS.unlink(destination).catch(() => {});
+      }
+    }
+
+    if (!hasValidExisting) {
+      await RNFS.unlink(tempDestination).catch(() => {});
       const download = RNFS.downloadFile({
         fromUrl: `${API_URL}/media/${encodeURIComponent(cleanMediaId)}`,
-        toFile: destination,
+        toFile: tempDestination,
         headers: {
           Authorization: `Bearer ${token}`,
         },
       });
       const res = await download.promise;
-      if (res.statusCode !== 200 || !res.bytesWritten) {
-        await RNFS.unlink(destination).catch(() => {});
+      const tempStat = await RNFS.stat(tempDestination).catch(() => null);
+      if (res.statusCode !== 200 || !res.bytesWritten || Number(tempStat?.size) <= 0) {
+        await RNFS.unlink(tempDestination).catch(() => {});
         throw new Error(`Media download failed (${res.statusCode})`);
       }
+      await RNFS.unlink(destination).catch(() => {});
+      await RNFS.moveFile(tempDestination, destination);
     }
 
-    // Acknowledge download so server deletes MediaBlob immediately.
     markMediaAvailability(destination, true);
-    fetch(`${API_URL}/media/${encodeURIComponent(cleanMediaId)}/ack`, {
-      method: 'POST',
-      headers: {Authorization: `Bearer ${token}`},
-    }).catch(() => {});
-
     return relativePath;
   })().finally(() => {
     inFlightMediaDownloads.delete(cleanMediaId);

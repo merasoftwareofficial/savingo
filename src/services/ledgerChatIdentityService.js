@@ -79,7 +79,7 @@ export const derivePeerUserId = value => {
   if (explicit) {
     return explicit;
   }
-  const recordId = normalizeText(value?.recordID);
+  const recordId = normalizeText(value?.recordID || value?.recordId);
   if (recordId.startsWith('app_')) {
     return normalizeText(recordId.slice(4));
   }
@@ -87,12 +87,18 @@ export const derivePeerUserId = value => {
 };
 
 export const deriveCanonicalRecordId = value => {
+  const explicitRecordId = normalizeText(value?.recordID || value?.recordId);
+  if (explicitRecordId.startsWith('app_')) {
+    return explicitRecordId;
+  }
   const peerUserId = derivePeerUserId(value);
   if (peerUserId) {
     return `app_${peerUserId}`;
   }
-  return normalizeText(value?.recordID);
+  return explicitRecordId;
 };
+
+export const normalizeRecordId = deriveCanonicalRecordId;
 
 export const normalizeLedgerContactIdentity = (value = {}, options = {}) => {
   const userId = derivePeerUserId(value);

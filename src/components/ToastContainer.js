@@ -1,30 +1,35 @@
-import React from 'react';
+import React, {useContext} from 'react';
 import {View, StyleSheet} from 'react-native';
 import Toast from './Toast';
-import {useToast} from '../hooks/useToast';
-import AppModal from './ui/AppModal';
+import {ToastContext} from '../context/ToastContext';
 
-const ToastContainer = () => {
-  const {toasts, dismissToast} = useToast();
+const ToastContainer = ({inModal = false, modalId = ''}) => {
+  const toastContext = useContext(ToastContext);
+  if (!toastContext) {
+    return null;
+  }
+  const {toasts, dismissToast, topModalId, hasOpenModal, isKeyboardVisible} = toastContext;
+  const shouldRenderHere = inModal
+    ? Boolean(modalId && topModalId === modalId)
+    : !hasOpenModal;
 
-  if (toasts.length === 0) {
+  if (!shouldRenderHere || toasts.length === 0) {
     return null;
   }
 
   return (
-    <AppModal visible>
-      <View style={styles.container} pointerEvents="box-none">
-        {toasts.map(toast => (
-          <Toast
-            key={toast.id}
-            message={toast.message}
-            type={toast.type}
-            duration={toast.duration}
-            onDismiss={() => dismissToast(toast.id)}
-          />
-        ))}
-      </View>
-    </AppModal>
+    <View style={styles.container} pointerEvents="box-none">
+      {toasts.map(toast => (
+        <Toast
+          key={toast.id}
+          message={toast.message}
+          type={toast.type}
+          duration={toast.duration}
+          inTopSlot={Boolean(inModal || isKeyboardVisible)}
+          onDismiss={() => dismissToast(toast.id)}
+        />
+      ))}
+    </View>
   );
 };
 
@@ -36,6 +41,7 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     zIndex: 9999,
+    elevation: 24,
   },
 });
 

@@ -60,11 +60,14 @@ function setup({legacy = {}, conversations = [], latest = {}, selfUid = 'me', pr
     getItem: async key => (store.has(key) ? store.get(key) : null),
     setItem: async (key, value) => { store.set(key, String(value)); },
   };
+  const parchiiPayload = loadModule('../src/utils/parchiiPayload.js', {});
   const ledgerDb = loadModule('../src/services/ledgerDatabase.js', {
     'react-native-quick-sqlite': quickSqlite(files),
+    './mediaStorageService': {deleteLocalMedia: () => {}},
+    '../utils/parchiiPayload': parchiiPayload,
   });
   if (preInit) ledgerDb.initLedgerDatabase();
-  const normalizer = loadModule('../src/services/ledgerDomain/ledgerDomainNormalizer.js', {});
+  const identityService = loadModule('../src/services/ledgerChatIdentityService.js', {});
   const contactStore = loadModule('../src/services/ledgerContactStore.js', {
     '@react-native-async-storage/async-storage': {__esModule: true, default: AsyncStorage},
     '@react-native-firebase/auth': {__esModule: true, default: () => ({currentUser: selfUid ? {uid: selfUid} : null})},
@@ -74,7 +77,7 @@ function setup({legacy = {}, conversations = [], latest = {}, selfUid = 'me', pr
       setupCalls.count += 1;
       ledgerDb.initLedgerDatabase();
     }},
-    './ledgerDomain/ledgerDomainNormalizer': normalizer,
+    './ledgerChatIdentityService': identityService,
   });
   const sql = (query, params = []) => files.get('ledgerDB.db').prepare(query).all(...params).map(r => ({...r}));
   return {ledgerDb, contactStore, store, sql, files, setupCalls};

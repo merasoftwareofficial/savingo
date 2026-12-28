@@ -465,14 +465,14 @@ const ParchiiModal = ({
 
   const headerTitle =
     step === 'view'
-      ? viewedPayload?.title || 'Parchii Details'
+      ? viewedPayload?.title || 'Slip Details'
       : step === 'confirm'
         ? isEditingExisting
-          ? 'Update Parchii'
-          : 'Confirm Parchii'
+          ? 'Update Slip'
+          : 'Confirm Slip'
         : isEditingExisting
-          ? 'Edit Parchii'
-          : 'New Parchii';
+          ? 'Edit Slip'
+          : 'New Slip';
 
   if (!modalRendered) {
     return null;
@@ -532,7 +532,7 @@ const ParchiiModal = ({
                   disabled={isSubmitting}
                   onPress={handleProceedToConfirm}>
                   <Text style={styles.headerSaveText}>
-                    {isEditingExisting ? 'Update' : 'Save Parchii'}
+                    {isEditingExisting ? 'Update' : 'Save'}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -674,7 +674,7 @@ const ParchiiModal = ({
               {isSubmitting ? (
                 <View style={styles.submittingWrap}>
                   <ActivityIndicator size="small" color={colors.primary} />
-                  <Text style={styles.submittingText}>Updating parchii...</Text>
+                  <Text style={styles.submittingText}>Updating slip...</Text>
                 </View>
               ) : isSender ? (
                 <View style={styles.viewActionsRow}>
@@ -689,7 +689,7 @@ const ParchiiModal = ({
                     activeOpacity={0.85}
                     onPress={handleEnterEditFromView}>
                     <Icon name="create-outline" size={18} color={colors.onPrimary} />
-                    <Text style={styles.primaryActionText}>Edit Parchii</Text>
+                    <Text style={styles.primaryActionText}>Edit Slip</Text>
                   </TouchableOpacity>
                 </View>
               ) : (
@@ -714,7 +714,7 @@ const ParchiiModal = ({
                         color={colors.white}
                       />
                       <Text style={[styles.primaryActionText, {color: colors.white}]}>
-                        Confirm Parchii
+                        Confirm Slip
                       </Text>
                     </TouchableOpacity>
                   ) : null}
@@ -879,7 +879,7 @@ const ParchiiModal = ({
                   style={styles.saveBtn}
                   activeOpacity={0.85}
                   onPress={handleFooterNext}>
-                  <Text style={styles.saveBtnText}>Next</Text>
+                  <Text style={styles.saveBtnText}>Next Field</Text>
                   <Icon name="arrow-forward" size={16} color={colors.onPrimary} />
                 </TouchableOpacity>
               </View>
@@ -917,15 +917,15 @@ const ParchiiModal = ({
 
               <Text style={styles.confirmPrompt}>
                 {isEditingExisting
-                  ? 'Save updated Parchii as Paid or Get?'
-                  : 'Use this Parchii as Paid or Get?'}
+                  ? 'Save updated Slip as Paid or Get?'
+                  : 'Use this Slip as Paid or Get?'}
               </Text>
 
               {isSubmitting ? (
                 <View style={styles.submittingWrap}>
                   <ActivityIndicator size="small" color={colors.primary} />
                   <Text style={styles.submittingText}>
-                    {isEditingExisting ? 'Updating Parchii...' : 'Recording Parchii...'}
+                    {isEditingExisting ? 'Updating Slip...' : 'Recording Slip...'}
                   </Text>
                 </View>
               ) : (

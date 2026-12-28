@@ -22,12 +22,18 @@ internal object ChatComposerStorage {
 
   fun draft(context: Context, owner: String, conversation: String): String? =
     if (FirebaseAuth.getInstance().currentUser?.uid == owner)
-      prefs(context).getString(draftKey(owner, conversation), null) else null
+      prefs(context).getString(draftKey(owner, conversation), null)?.takeIf { it.isNotBlank() }
+    else null
 
   fun saveDraft(context: Context, owner: String, conversation: String, text: String) {
     if (owner.isBlank() || conversation.isBlank()) return
     if (FirebaseAuth.getInstance().currentUser?.uid != owner) return
-    prefs(context).edit().putString(draftKey(owner, conversation), text).apply()
+    val editor = prefs(context).edit()
+    if (text.isBlank()) {
+      editor.remove(draftKey(owner, conversation)).apply()
+      return
+    }
+    editor.putString(draftKey(owner, conversation), text).apply()
   }
 
   @Synchronized

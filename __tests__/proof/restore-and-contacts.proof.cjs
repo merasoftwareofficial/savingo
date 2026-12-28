@@ -237,7 +237,11 @@ test('#3 number now owned by Vikas: repair creates a second Raju that is Vikas; 
     getAllKeys: async () => [...store.keys()],
     multiRemove: async keys => keys.forEach(k => store.delete(k)),
   };
-  const ledgerDb = loadModule('src/services/ledgerDatabase.js', {'react-native-quick-sqlite': quickSqlite(dbs)});
+  const ledgerDb = loadModule('src/services/ledgerDatabase.js', {
+    'react-native-quick-sqlite': quickSqlite(dbs),
+    './mediaStorageService': {deleteLocalMedia: () => {}},
+    '../utils/parchiiPayload': loadModule('src/utils/parchiiPayload.js', {}),
+  });
   ledgerDb.initLedgerDatabase();
   const contactStore = loadModule('src/services/ledgerContactStore.js', {
     '@react-native-async-storage/async-storage': {__esModule: true, default: AsyncStorage},
@@ -245,7 +249,7 @@ test('#3 number now owned by Vikas: repair creates a second Raju that is Vikas; 
     './ledgerDatabase': ledgerDb,
     './chatDatabase': {getConversations: () => [], getLatestMessagePerUser: () => ({})},
     './dbLifecycleManager': {ensureLedgerFeatureDatabasesReady: () => ledgerDb.initLedgerDatabase()},
-    './ledgerDomain/ledgerDomainNormalizer': loadModule('src/services/ledgerDomain/ledgerDomainNormalizer.js', {}),
+    './ledgerChatIdentityService': loadModule('src/services/ledgerChatIdentityService.js', {}),
   });
   await contactStore.saveLedgerContacts([{
     recordID: 'app_A', userId: 'A', isAppUser: 1, displayName: 'Raju',

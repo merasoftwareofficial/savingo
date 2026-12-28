@@ -16,7 +16,10 @@ const ChatWallpaper = () => {
   const fillColor = isDark ? 'rgba(255, 255, 255, 0.035)' : 'rgba(17, 24, 39, 0.045)';
 
   return (
-    <View pointerEvents="none" style={[styles.container, {backgroundColor: bgColor}]}>
+    <View
+      pointerEvents="none"
+      renderToHardwareTextureAndroid
+      style={[styles.container, {backgroundColor: bgColor}]}>
       <Svg width={svgWidth} height={fixedHeight}>
         <Defs>
           <Pattern

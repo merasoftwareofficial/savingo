@@ -19,6 +19,7 @@ import {
   Platform,
 } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import auth from '@react-native-firebase/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -52,7 +53,6 @@ import {
   runFirstLaunchDeferredPhase,
   runFirstLaunchPhaseA,
 } from './src/services/startupOrchestrator';
-import {startLedgerDomainShadowEventBridge} from './src/services/ledgerDomain/ledgerDomainShadowService';
 import {
   ensureStartupHomeReadiness,
   getStartupSessionFlags,
@@ -879,15 +879,6 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
-    const stopLedgerDomainBridge = startLedgerDomainShadowEventBridge();
-    return () => {
-      if (typeof stopLedgerDomainBridge === 'function') {
-        stopLedgerDomainBridge();
-      }
-    };
-  }, []);
-
-  useEffect(() => {
     if (Platform.OS !== 'android' || !startupP0Ready) {
       return () => {};
     }
@@ -1191,64 +1182,62 @@ function AppContent() {
 
   return (
     <ChatStoreProvider>
-      <ToastProvider>
-        <SessionUserProvider>
-          <StatusBar barStyle={statusBarStyle} />
-          <View style={styles.root}>
-            <AppNavigator
-              onReady={handleNavigationReady}
-              onRouteChange={handleAppNavigatorRouteChange}
-            />
-            <PhoneClaimDecisionModal
-              visible={Boolean(activePhoneClaim)}
-              claim={activePhoneClaim}
-              loadingAction={phoneClaimActionLoading}
-              onApprove={() => {
-                void handlePhoneClaimDecision('approve');
-              }}
-              onReject={() => {
-                void handlePhoneClaimDecision('reject');
-              }}
-              onBlock={() => {
-                void handlePhoneClaimDecision('block');
-              }}
-            />
-            <ToastContainer />
-            <Modal
-              visible={updateVisible}
-              transparent
-              animationType="fade"
-              onRequestClose={handleSkipUpdate}>
-              <View style={styles.updateOverlay}>
-                <View style={styles.updateCard}>
-                  <Text style={styles.updateTitle}>Update available</Text>
-                  <Text style={styles.updateMessage}>
-                    A newer app version
-                    {visibleVersionLabel ? ` (${visibleVersionLabel})` : ''} is
-                    available. Update now for the latest improvements.
-                  </Text>
-                  <View style={styles.updateActions}>
-                    <TouchableOpacity
-                      style={styles.updateSkipButton}
-                      onPress={handleSkipUpdate}
-                      disabled={updatingNow}>
-                      <Text style={styles.updateSkipText}>Skip</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.updateNowButton}
-                      onPress={handleUpdateNow}
-                      disabled={updatingNow}>
-                      <Text style={styles.updateNowText}>
-                        {updatingNow ? 'Opening...' : 'Update now'}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+      <SessionUserProvider>
+        <StatusBar barStyle={statusBarStyle} />
+        <View style={styles.root}>
+          <AppNavigator
+            onReady={handleNavigationReady}
+            onRouteChange={handleAppNavigatorRouteChange}
+          />
+          <PhoneClaimDecisionModal
+            visible={Boolean(activePhoneClaim)}
+            claim={activePhoneClaim}
+            loadingAction={phoneClaimActionLoading}
+            onApprove={() => {
+              void handlePhoneClaimDecision('approve');
+            }}
+            onReject={() => {
+              void handlePhoneClaimDecision('reject');
+            }}
+            onBlock={() => {
+              void handlePhoneClaimDecision('block');
+            }}
+          />
+          <ToastContainer />
+          <Modal
+            visible={updateVisible}
+            transparent
+            animationType="fade"
+            onRequestClose={handleSkipUpdate}>
+            <View style={styles.updateOverlay}>
+              <View style={styles.updateCard}>
+                <Text style={styles.updateTitle}>Update available</Text>
+                <Text style={styles.updateMessage}>
+                  A newer app version
+                  {visibleVersionLabel ? ` (${visibleVersionLabel})` : ''} is
+                  available. Update now for the latest improvements.
+                </Text>
+                <View style={styles.updateActions}>
+                  <TouchableOpacity
+                    style={styles.updateSkipButton}
+                    onPress={handleSkipUpdate}
+                    disabled={updatingNow}>
+                    <Text style={styles.updateSkipText}>Skip</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.updateNowButton}
+                    onPress={handleUpdateNow}
+                    disabled={updatingNow}>
+                    <Text style={styles.updateNowText}>
+                      {updatingNow ? 'Opening...' : 'Update now'}
+                    </Text>
+                  </TouchableOpacity>
                 </View>
               </View>
-            </Modal>
-          </View>
-        </SessionUserProvider>
-      </ToastProvider>
+            </View>
+          </Modal>
+        </View>
+      </SessionUserProvider>
     </ChatStoreProvider>
   );
 }
@@ -1282,13 +1271,17 @@ function App() {
   }, []);
 
   return (
-    <SafeAreaProvider>
-      <ThemeProvider>
-        <AppAlertProvider>
-          <AppContent />
-        </AppAlertProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={{flex: 1}}>
+      <SafeAreaProvider>
+        <ThemeProvider>
+          <ToastProvider>
+            <AppAlertProvider>
+              <AppContent />
+            </AppAlertProvider>
+          </ToastProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 

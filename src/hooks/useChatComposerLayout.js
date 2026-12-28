@@ -1,6 +1,10 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Keyboard, Platform} from 'react-native';
-import {spacing} from '../utils/theme';
+import {useCallback, useEffect, useRef, useState} from 'react';
+import {InteractionManager, Keyboard, Platform} from 'react-native';
+import {
+  useAnimatedStyle,
+  useEvent,
+  useSharedValue,
+} from 'react-native-reanimated';
 
 const useChatComposerLayout = ({
   isAppUser,
@@ -12,94 +16,56 @@ const useChatComposerLayout = ({
   perfLog,
 }) => {
   const [shouldHideActionButtons, setShouldHideActionButtons] = useState(false);
+  const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
   const [softInputHeight, setSoftInputHeight] = useState(0);
-  const [chatComposerHeight, setChatComposerHeight] = useState(
-    56 + spacing.sm + insetsBottom,
-  );
 
-  const chatInputAvoidOffset = Platform.OS === 'android' ? 10 : 0;
-  const normalizedSoftInputHeight = useMemo(
-    () =>
-      Math.min(
-        Math.max(0, softInputHeight),
-        Math.round(screenHeight * 0.45),
-      ),
-    [screenHeight, softInputHeight],
-  );
-  const listKeyboardSpacerHeight =
-    isAppUser === true && shouldHideActionButtons
-      ? Math.max(chatComposerHeight, normalizedSoftInputHeight)
-      : 0;
+  const maxSpacerDip = Math.round(screenHeight * 0.55);
+  const insetsBottomSv = useSharedValue(insetsBottom);
+  const maxSpacerSv = useSharedValue(maxSpacerDip);
+  const imeOverlapSv = useSharedValue(0);
+  const imeBottomSv = useSharedValue(0);
+  const imeVisibleSv = useSharedValue(false);
+  const willOverlapSv = useSharedValue(false);
+
+  useEffect(() => {
+    insetsBottomSv.value = insetsBottom;
+    maxSpacerSv.value = maxSpacerDip;
+  }, [insetsBottom, insetsBottomSv, maxSpacerDip, maxSpacerSv]);
 
   const softInputHeightRef = useRef(softInputHeight);
   softInputHeightRef.current = softInputHeight;
-  const listKeyboardSpacerHeightRef = useRef(listKeyboardSpacerHeight);
-  listKeyboardSpacerHeightRef.current = listKeyboardSpacerHeight;
   const shouldHideActionButtonsRef = useRef(shouldHideActionButtons);
   shouldHideActionButtonsRef.current = shouldHideActionButtons;
+  const pendingFocusAfterWindowGainRef = useRef(false);
 
+  // iOS only: Android drives bottom layout directly via ImeComposerContainer WindowInsetsAnimationCompat.
   useEffect(() => {
-    const onKeyboardDidShow = event => {
-      if (Platform.OS === 'android') {
-        return;
-      }
-      const keyboardHeight = Math.max(
-        0,
-        Math.round(event?.endCoordinates?.height || 0),
-      );
-      if (keyboardHeight > 0) {
-        setSoftInputHeight(prev => (prev === keyboardHeight ? prev : keyboardHeight));
-      }
-      perfLog('keyboard:did-show', {
-        height: keyboardHeight,
-        softInputHeight: softInputHeightRef.current,
-        listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
-        shouldHideActionButtons: shouldHideActionButtonsRef.current,
-        inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
-      });
-    };
-
-    const onKeyboardDidHide = () => {
-      if (Platform.OS === 'android') {
-        const inputFocused = Boolean(chatInputRef.current?.isFocused?.());
-        if (!inputFocused || softInputHeightRef.current === 0) {
-          setSoftInputHeight(0);
-          setShouldHideActionButtons(false);
-        }
-        return;
-      }
-      perfLog('keyboard:did-hide', {
-        softInputHeight: softInputHeightRef.current,
-        listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
-        shouldHideActionButtons: shouldHideActionButtonsRef.current,
-        inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
-      });
+    if (Platform.OS === 'android') {
+      return undefined;
+    }
+    const showSub = Keyboard.addListener('keyboardWillShow', event => {
+      const keyboardHeight = Math.max(0, Math.round(event?.endCoordinates?.height || 0));
+      setSoftInputHeight(keyboardHeight);
+      imeOverlapSv.value = keyboardHeight;
+      imeBottomSv.value = keyboardHeight;
+      imeVisibleSv.value = true;
+      setIsKeyboardOpen(true);
+      setShouldHideActionButtons(true);
+    });
+    const hideSub = Keyboard.addListener('keyboardWillHide', () => {
       setSoftInputHeight(0);
+      imeOverlapSv.value = 0;
+      imeBottomSv.value = 0;
+      imeVisibleSv.value = false;
+      setIsKeyboardOpen(false);
       setShouldHideActionButtons(false);
-    };
-
-    const showSub = Keyboard.addListener('keyboardDidShow', onKeyboardDidShow);
-    const hideSub = Keyboard.addListener('keyboardDidHide', onKeyboardDidHide);
+      chatInputRef.current?.blur?.();
+    });
     return () => {
       showSub.remove();
       hideSub.remove();
     };
-  }, [chatInputRef, perfLog]);
-
-  useEffect(() => {
-    perfLog('keyboard:spacer-state', {
-      softInputHeight,
-      listKeyboardSpacerHeight,
-      shouldHideActionButtons,
-      inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
-    });
-  }, [
-    chatInputRef,
-    listKeyboardSpacerHeight,
-    perfLog,
-    shouldHideActionButtons,
-    softInputHeight,
-  ]);
+  }, [chatInputRef, imeBottomSv, imeOverlapSv, imeVisibleSv]);
 
   useEffect(() => {
     actionButtonsChangedAtRef.current = Date.now();
@@ -116,104 +82,181 @@ const useChatComposerLayout = ({
     shouldHideActionButtons,
   ]);
 
-  const handleComposerLayout = useCallback(event => {
-    const nextHeight = Math.max(
-      0,
-      Math.round(event?.nativeEvent?.layout?.height || 0),
-    );
-    if (nextHeight > 0) {
-      setChatComposerHeight(prev => (prev === nextHeight ? prev : nextHeight));
-    }
-  }, []);
+  const handleSoftInputProgress = useEvent(
+    event => {
+      'worklet';
+      const overlap = Math.min(
+        maxSpacerSv.value,
+        Math.max(0, Number(event?.softInputHeight || 0)),
+      );
+      const bottom = Math.min(
+        maxSpacerSv.value,
+        Math.max(0, Number(event?.imeBottomDip || 0)),
+      );
+      const visible = Boolean(event?.imeVisible);
+      imeOverlapSv.value = overlap;
+      imeBottomSv.value = bottom;
+      imeVisibleSv.value = visible;
+    },
+    ['onSoftInputProgress'],
+  );
 
   const handleSoftInputHeightChange = useCallback(
     event => {
-      const nextHeight = Math.max(
-        0,
-        event?.nativeEvent?.softInputHeight || 0,
+      const nextHeight = Math.min(
+        maxSpacerDip,
+        Math.max(0, Math.round(Number(event?.nativeEvent?.softInputHeight || 0))),
       );
+      const visible = Boolean(event?.nativeEvent?.imeVisible);
+      imeOverlapSv.value = nextHeight;
+      imeBottomSv.value = Math.min(
+        maxSpacerDip,
+        Math.max(0, Number(event?.nativeEvent?.imeBottomDip || 0)),
+      );
+      imeVisibleSv.value = visible;
+      setSoftInputHeight(prev => (prev === nextHeight ? prev : nextHeight));
       perfLog('avoidsoftinput:height-change', {
         previousHeight: softInputHeightRef.current,
         nextHeight,
-        shouldHideActionButtons: shouldHideActionButtonsRef.current,
-        inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
+        visible,
       });
-      setSoftInputHeight(prev => (prev === nextHeight ? prev : nextHeight));
     },
-    [chatInputRef, perfLog],
+    [imeBottomSv, imeOverlapSv, imeVisibleSv, maxSpacerDip, perfLog],
   );
 
-  const handleSoftInputShown = useCallback(() => {
-    perfLog('avoidsoftinput:shown', {
-      softInputHeight: softInputHeightRef.current,
-      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
-      shouldHideActionButtons: shouldHideActionButtonsRef.current,
-      inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
-    });
-  }, [chatInputRef, perfLog]);
+  const handleSoftInputShown = useCallback(
+    event => {
+      const visible = event?.nativeEvent?.imeVisible !== false;
+      if (!visible) {
+        return;
+      }
+      willOverlapSv.value = Number(event?.nativeEvent?.softInputHeight || 0) > 0;
+      imeVisibleSv.value = true;
+      setIsKeyboardOpen(true);
+      setShouldHideActionButtons(true);
+      perfLog('avoidsoftinput:shown', {
+        softInputHeight: softInputHeightRef.current,
+      });
+    },
+    [imeVisibleSv, perfLog, willOverlapSv],
+  );
 
   const handleSoftInputHidden = useCallback(() => {
+    imeOverlapSv.value = 0;
+    imeBottomSv.value = 0;
+    imeVisibleSv.value = false;
+    willOverlapSv.value = false;
+    setSoftInputHeight(0);
+    setIsKeyboardOpen(false);
+    setShouldHideActionButtons(false);
+    // Guarantee Android TextInput never stays in phantom focus after Back/swipe IME dismissal,
+    // so subsequent Reply/tap focus() always reopens the keyboard cleanly.
+    chatInputRef.current?.blur?.();
     perfLog('avoidsoftinput:hidden', {
       softInputHeight: softInputHeightRef.current,
-      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
-      shouldHideActionButtons: shouldHideActionButtonsRef.current,
-      inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
+  }, [chatInputRef, imeBottomSv, imeOverlapSv, imeVisibleSv, perfLog, willOverlapSv]);
+
+  const resetKeyboardLayout = useCallback(() => {
+    pendingFocusAfterWindowGainRef.current = false;
+    imeOverlapSv.value = 0;
+    imeBottomSv.value = 0;
+    imeVisibleSv.value = false;
+    willOverlapSv.value = false;
     setSoftInputHeight(0);
+    setIsKeyboardOpen(false);
     setShouldHideActionButtons(false);
-  }, [chatInputRef, perfLog]);
+    chatInputRef.current?.blur?.();
+    Keyboard.dismiss();
+  }, [chatInputRef, imeBottomSv, imeOverlapSv, imeVisibleSv, willOverlapSv]);
+
+  const triggerCleanComposerFocus = useCallback(() => {
+    if (chatInputRef.current?.isFocused?.()) {
+      chatInputRef.current?.blur?.();
+    }
+    requestAnimationFrame(() => {
+      chatInputRef.current?.focus?.();
+    });
+  }, [chatInputRef]);
+
+  const focusComposer = useCallback(
+    ({afterModalClose = false} = {}) => {
+      if (afterModalClose) {
+        if (Platform.OS === 'android') {
+          pendingFocusAfterWindowGainRef.current = true;
+          return;
+        }
+        InteractionManager.runAfterInteractions(() => {
+          triggerCleanComposerFocus();
+        });
+        return;
+      }
+      pendingFocusAfterWindowGainRef.current = false;
+      triggerCleanComposerFocus();
+    },
+    [triggerCleanComposerFocus],
+  );
+
+  const handleWindowFocusGain = useCallback(() => {
+    if (!pendingFocusAfterWindowGainRef.current) {
+      return;
+    }
+    pendingFocusAfterWindowGainRef.current = false;
+    triggerCleanComposerFocus();
+  }, [triggerCleanComposerFocus]);
 
   const handleInputTouchStart = useCallback(() => {
     inputTapAtRef.current = Date.now();
-    perfLog('chat-input:touch-start', {
-      shouldHideActionButtons: shouldHideActionButtonsRef.current,
-      softInputHeight: softInputHeightRef.current,
-      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
-      inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
-    });
-    setShouldHideActionButtons(prev => (prev ? prev : true));
-  }, [chatInputRef, inputTapAtRef, perfLog]);
+  }, [inputTapAtRef]);
 
   const handleInputFocus = useCallback(() => {
-    const sinceTouchMs = inputTapAtRef.current
-      ? Date.now() - inputTapAtRef.current
-      : null;
-    perfLog('chat-input:focus', {
-      sinceTouchMs,
-      shouldHideActionButtons: shouldHideActionButtonsRef.current,
-      softInputHeight: softInputHeightRef.current,
-      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
-      inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
-    });
-  }, [chatInputRef, inputTapAtRef, perfLog]);
+    // On Android, ImeComposerContainerView's WindowInsets callbacks are the SSOT for IME visibility.
+    // Setting hidden/open flags solely from View focus hides Paid/Get if a Dialog blocks showSoftInput.
+    if (Platform.OS === 'ios') {
+      setIsKeyboardOpen(true);
+      setShouldHideActionButtons(true);
+    }
+  }, []);
 
   const handleInputBlur = useCallback(() => {
     perfLog('chat-input:blur', {
-      sinceTouchMs: inputTapAtRef.current ? Date.now() - inputTapAtRef.current : null,
-      shouldHideActionButtons: shouldHideActionButtonsRef.current,
-      softInputHeight: softInputHeightRef.current,
-      listKeyboardSpacerHeight: listKeyboardSpacerHeightRef.current,
       inputFocused: Boolean(chatInputRef.current?.isFocused?.()),
     });
-    setSoftInputHeight(0);
-    setShouldHideActionButtons(false);
-  }, [chatInputRef, inputTapAtRef, perfLog]);
+  }, [chatInputRef, perfLog]);
+
+  // Drives real flex layout space BELOW ChatComposer (OUTSIDE FlatList):
+  // - Closed: insetsBottom so composer clears Android navigation bar.
+  // - Android 16 edge-to-edge open: imeBottomSv (from screen bottom to keyboard top).
+  // - Android <=12 adjustResize open (imeOverlapSv === 0 while imeVisibleSv === true): 0.
+  const animatedKeyboardSpacerStyle = useAnimatedStyle(() => {
+    if (imeOverlapSv.value > 0) {
+      return {height: Math.max(insetsBottomSv.value, imeBottomSv.value)};
+    }
+    if (imeVisibleSv.value && !willOverlapSv.value) {
+      return {height: 0};
+    }
+    return {height: insetsBottomSv.value};
+  });
 
   return {
-    chatComposerHeight,
-    chatInputAvoidOffset,
-    listKeyboardSpacerHeight,
-    setShouldHideActionButtons,
-    setSoftInputHeight,
+    chatInputAvoidOffset: Platform.OS === 'android' ? 0 : 0,
+    isKeyboardOpen,
     shouldHideActionButtons,
     softInputHeight,
-    handleComposerLayout,
+    animatedKeyboardSpacerStyle,
+    setShouldHideActionButtons,
+    setSoftInputHeight,
     handleInputBlur,
     handleInputFocus,
     handleInputTouchStart,
+    handleSoftInputProgress,
     handleSoftInputHeightChange,
     handleSoftInputHidden,
     handleSoftInputShown,
+    handleWindowFocusGain,
+    focusComposer,
+    resetKeyboardLayout,
+    isAppUser,
   };
 };
 

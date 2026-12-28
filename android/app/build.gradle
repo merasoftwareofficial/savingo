@@ -94,8 +94,8 @@ android {
         applicationId "com.merasoftware.savingo.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 125
-        versionName "3.1.2.5"
+        versionCode 127
+        versionName "3.1.2.7"
         manifestPlaceholders = [usesCleartextTraffic: "true"]
     }
     splits {

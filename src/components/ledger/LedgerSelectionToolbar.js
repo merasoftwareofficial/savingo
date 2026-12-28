@@ -14,6 +14,8 @@ const LedgerSelectionToolbar = ({
   onSyncSelected,
   onCopySelected,
   onDeleteSelected,
+  showMoreAction = false,
+  onMorePress,
 }) => {
   const {colors} = useTheme();
   const showSyncAction = selectionType === 'transaction';
@@ -83,6 +85,21 @@ const LedgerSelectionToolbar = ({
           color={selectedCount > 0 ? colors.error : colors.text.light}
         />
       </TouchableOpacity>
+      {showMoreAction && onMorePress ? (
+        <TouchableOpacity
+          style={styles.selectionHeaderActionButton}
+          onPress={onMorePress}
+          disabled={selectedCount === 0}
+          activeOpacity={0.8}
+          accessibilityRole="button"
+          accessibilityLabel="More actions">
+          <Icon
+            name="ellipsis-vertical"
+            size={20}
+            color={selectedCount > 0 ? colors.headerIcon : colors.text.light}
+          />
+        </TouchableOpacity>
+      ) : null}
     </View>
     </>
   );

@@ -6,6 +6,20 @@ import {cancelComposerSend} from '../services/chatComposerHandoff';
 import {deleteMessagesForEveryone} from '../services/messagingService';
 import {formatParchiiForClipboard} from '../utils/parchiiPayload';
 
+const haveSameSelectedKeys = (left = {}, right = {}) => {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) {
+    return false;
+  }
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    if (!right[leftKeys[i]]) {
+      return false;
+    }
+  }
+  return true;
+};
+
 const useLedgerSelectionMode = ({
   timelineForList,
   currentUserId,
@@ -82,7 +96,11 @@ const useLedgerSelectionMode = ({
     if (Object.keys(next).length === 0) {
       return;
     }
-    setSelectionState({type, ids: next});
+    setSelectionState(prev =>
+      prev.type === type && haveSameSelectedKeys(prev.ids, next)
+        ? prev
+        : {type, ids: next},
+    );
   }, []);
 
   const toggleItemSelection = useCallback((type, itemId) => {
@@ -175,6 +193,40 @@ const useLedgerSelectionMode = ({
     syncSelectedTransactions,
   ]);
 
+  const copyMessageList = useCallback(
+    messagesToCopy => {
+      if (!Array.isArray(messagesToCopy) || messagesToCopy.length === 0) {
+        showToast('Nothing selected', 'error');
+        return;
+      }
+      const ordered = [...messagesToCopy].sort(
+        (a, b) => (a?.timestamp || 0) - (b?.timestamp || 0),
+      );
+      const payload = ordered
+        .map(message => {
+          const isSent = String(message?.sender_id || '') === String(currentUserId || '');
+          const senderName = isSent ? 'You' : getContactFirstName();
+          const timeLabel = formatTimeLabel(message?.timestamp);
+          const textValue =
+            message?.message_type === 'parchii'
+              ? (formatParchiiForClipboard(message?.transaction_request_data, formatCurrency) ||
+                  String(message?.message_text || '').trim())
+              : String(message?.message_text || '').trim() ||
+                (message?.message_type === 'voice'
+                  ? '[Voice message]'
+                  : message?.message_type === 'image'
+                    ? '[Photo]'
+                    : '');
+          return `${senderName} • ${timeLabel}\n${textValue}`;
+        })
+        .join('\n\n');
+
+      Clipboard.setString(payload);
+      showToast(`${ordered.length} message${ordered.length > 1 ? 's' : ''} copied`, 'success');
+    },
+    [currentUserId, formatCurrency, formatTimeLabel, getContactFirstName, showToast],
+  );
+
   const handleCopySelected = useCallback(() => {
     if (selectedEntries.length === 0) {
       showToast('Nothing selected', 'error');
@@ -200,38 +252,14 @@ const useLedgerSelectionMode = ({
       return;
     }
 
-    const ordered = [...selectedEntries].sort(
-      (a, b) => (a?.timestamp || 0) - (b?.timestamp || 0),
-    );
-    const payload = ordered
-      .map(message => {
-        const isSent = String(message?.sender_id || '') === String(currentUserId || '');
-        const senderName = isSent ? 'You' : getContactFirstName();
-        const timeLabel = formatTimeLabel(message?.timestamp);
-        const textValue =
-          message?.message_type === 'parchii'
-            ? (formatParchiiForClipboard(message?.transaction_request_data, formatCurrency) ||
-                String(message?.message_text || '').trim())
-            : String(message?.message_text || '').trim() ||
-              (message?.message_type === 'voice'
-                ? '[Voice message]'
-                : message?.message_type === 'image'
-                  ? '[Photo]'
-                  : '');
-        return `${senderName} • ${timeLabel}\n${textValue}`;
-      })
-      .join('\n\n');
-
-    Clipboard.setString(payload);
-    showToast(`${ordered.length} message${ordered.length > 1 ? 's' : ''} copied`, 'success');
+    copyMessageList(selectedEntries);
     clearSelectionMode();
   }, [
     clearSelectionMode,
-    currentUserId,
+    copyMessageList,
     formatCurrency,
     formatDateLabel,
     formatTimeLabel,
-    getContactFirstName,
     selectedEntries,
     selectionType,
     showToast,
@@ -366,6 +394,57 @@ const useLedgerSelectionMode = ({
     ],
   );
 
+  const deleteMessageList = useCallback(
+    messagesToDelete => {
+      const ownIds = [];
+      const peerIds = [];
+      (messagesToDelete || []).forEach(msg => {
+        const id = String(msg?.message_id || msg?.id || '').trim();
+        if (!id) return;
+        if (String(msg?.sender_id || '') === String(currentUserId || '')) {
+          ownIds.push(id);
+        } else {
+          peerIds.push(id);
+        }
+      });
+
+      const visibleTargetIds = [...ownIds, ...peerIds];
+      const count = visibleTargetIds.length;
+      if (count === 0) {
+        showToast('Nothing selected', 'error');
+        return;
+      }
+      const buttons = [{text: 'Cancel', style: 'cancel'}];
+      if (ownIds.length > 0 && peerIds.length === 0) {
+        buttons.push({
+          text: 'Delete for everyone',
+          style: 'destructive',
+          onPress: () => executeDeleteForEveryone(ownIds),
+        });
+      } else if (ownIds.length > 0 && peerIds.length > 0) {
+        buttons.push({
+          text: `Delete my ${ownIds.length} for everyone`,
+          style: 'destructive',
+          onPress: () => executeDeleteForEveryone(ownIds),
+        });
+      }
+      buttons.push({
+        text: 'Delete for me',
+        style: 'destructive',
+        onPress: () => executeLocalMessageDelete(visibleTargetIds),
+      });
+
+      showAppAlert(
+        'Delete Messages',
+        peerIds.length > 0 && ownIds.length > 0
+          ? `${count} messages selected (only your ${ownIds.length} can be deleted for everyone).`
+          : `Delete ${count} selected message${count > 1 ? 's' : ''}?`,
+        buttons,
+      );
+    },
+    [currentUserId, executeDeleteForEveryone, executeLocalMessageDelete, showToast],
+  );
+
   const handleDeleteSelected = useCallback(() => {
     const ids = Object.keys(selectedIds);
     if (ids.length === 0) {
@@ -466,61 +545,15 @@ const useLedgerSelectionMode = ({
       return;
     }
 
-    const ownIds = [];
-    const peerIds = [];
-    selectedEntries.forEach(msg => {
-      const id = String(msg?.message_id || msg?.id || '').trim();
-      if (!id) return;
-      if (String(msg?.sender_id || '') === String(currentUserId || '')) {
-        ownIds.push(id);
-      } else {
-        peerIds.push(id);
-      }
-    });
-
-    const visibleTargetIds = [...ownIds, ...peerIds];
-    const count = visibleTargetIds.length;
-    if (count === 0) {
-      showToast('Nothing selected', 'error');
-      return;
-    }
-    const buttons = [{text: 'Cancel', style: 'cancel'}];
-    if (ownIds.length > 0 && peerIds.length === 0) {
-      buttons.push({
-        text: 'Delete for everyone',
-        style: 'destructive',
-        onPress: () => executeDeleteForEveryone(ownIds),
-      });
-    } else if (ownIds.length > 0 && peerIds.length > 0) {
-      buttons.push({
-        text: `Delete my ${ownIds.length} for everyone`,
-        style: 'destructive',
-        onPress: () => executeDeleteForEveryone(ownIds),
-      });
-    }
-    buttons.push({
-      text: 'Delete for me',
-      style: 'destructive',
-      onPress: () => executeLocalMessageDelete(visibleTargetIds),
-    });
-
-    showAppAlert(
-      'Delete Messages',
-      peerIds.length > 0 && ownIds.length > 0
-        ? `${count} messages selected (only your ${ownIds.length} can be deleted for everyone).`
-        : `Delete ${count} selected message${count > 1 ? 's' : ''}?`,
-      buttons,
-    );
+    deleteMessageList(selectedEntries);
   }, [
     canDeleteTransaction,
     canSyncDeleteForEveryone,
     clearSelectionMode,
     contactRecordId,
     conversationId,
-    currentUserId,
+    deleteMessageList,
     deleteTransaction,
-    executeDeleteForEveryone,
-    executeLocalMessageDelete,
     hardDeleteTransaction,
     loadData,
     loadUnifiedTimeline,
@@ -546,6 +579,8 @@ const useLedgerSelectionMode = ({
     handleSyncSelected,
     handleCopySelected,
     handleDeleteSelected,
+    copyMessageList,
+    deleteMessageList,
   };
 };
 

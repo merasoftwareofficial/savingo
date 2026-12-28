@@ -5,7 +5,7 @@ import {
   NavigationContainer,
   createNavigationContainerRef,
 } from '@react-navigation/native';
-import { createStackNavigator } from '@react-navigation/stack';
+import {createNativeStackNavigator} from '@react-navigation/native-stack';
 
 import LoginScreen from '../screens/LoginScreen';
 import PreparingAppScreen from '../screens/PreparingAppScreen';
@@ -36,7 +36,7 @@ import {useTheme} from '../context/ThemeContext';
 import {perfLog, perfNow} from '../utils/perfLogger';
 
 
-const Stack = createStackNavigator();
+const Stack = createNativeStackNavigator();
 export const navigationRef = createNavigationContainerRef();
 
 const AppNavigator = ({onReady, onRouteChange}) => {
@@ -100,9 +100,8 @@ const AppNavigator = ({onReady, onRouteChange}) => {
         initialRouteName="Boot"
         screenOptions={{
           headerShown: false,
-          detachInactiveScreens: false,
           animation: 'slide_from_right',
-          cardStyle: {backgroundColor: colors.background},
+          contentStyle: {backgroundColor: colors.background},
         }}>
         <Stack.Screen
           name="Boot"
@@ -133,13 +132,13 @@ const AppNavigator = ({onReady, onRouteChange}) => {
           name="CreditCardAccountDetail"
           component={CreditCardAccountScreen}
         />
-        <Stack.Screen name="MoreNative" component={MoreScreen} options={{
-          animation: 'slide_from_right',
-          transitionSpec: {
-            open: {animation: 'timing', config: {duration: 120}},
-            close: {animation: 'timing', config: {duration: 120}},
-          },
-        }} />
+        <Stack.Screen
+          name="MoreNative"
+          component={MoreScreen}
+          options={{
+            animation: 'slide_from_right',
+          }}
+        />
         <Stack.Screen name="ProfileSettingsNative" component={ProfileSettings} />
         <Stack.Screen name="ProfileSettings" component={ProfileSettings} />
         <Stack.Screen name="AmountEntry" component={AmountEntryScreen} />
@@ -154,7 +153,7 @@ const AppNavigator = ({onReady, onRouteChange}) => {
           name="LedgerContactDetail"
           component={LedgerContactDetailScreen}
           options={{
-            cardStyle: {backgroundColor: colors.background},
+            contentStyle: {backgroundColor: colors.background},
           }}
         />
         <Stack.Screen name="contactprofilescreen" component={ContactProfileScreen} />
@@ -168,7 +167,6 @@ const AppNavigator = ({onReady, onRouteChange}) => {
           component={SettingsScreen}
           options={{
             animation: 'slide_from_right',
-            detachPreviousScreen: true,
           }}
         />
         <Stack.Screen name="Backup" component={BackupScreen} />

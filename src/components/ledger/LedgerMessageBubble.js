@@ -1,15 +1,13 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, StyleSheet, Text, TouchableOpacity, View} from 'react-native';
 import Reanimated, {
-  interpolateColor,
   useAnimatedStyle,
   useSharedValue,
-  withSequence,
-  withSpring,
   withTiming,
 } from 'react-native-reanimated';
 import Icon from 'react-native-vector-icons/Ionicons';
 import TapEffect from '../ui/TapEffect';
+import SwipeReplyRow from './SwipeReplyRow';
 import {getChatStatusIndicator} from '../../services/chatMessageStatus';
 import {
   getCachedMediaAvailability,
@@ -23,81 +21,153 @@ import {
   subscribeVoicePlayback,
   toggleVoicePlayback,
 } from '../../services/voicePlayerManager';
-import {formatParchiiAmount, parseParchiiPayload} from '../../utils/parchiiPayload';
+import {
+  formatParchiiAmount,
+  getSlipStatusMeta,
+  parseParchiiPayload,
+} from '../../utils/parchiiPayload';
+import {formatTimelineDate, formatTimelineTime} from '../../utils/ledgerTimelineFormatters';
 import {fontSize, spacing} from '../../utils/theme';
 
-// A just-sent optimistic bubble mounts within this window; older rows mount without the entry animation.
+// A just-sent optimistic bubble mounts within this window; older rows mount as plain Views with zero entry worklet.
 const FRESH_SEND_WINDOW_MS = 1500;
+const VOICE_HIT_SLOP = {top: 8, bottom: 8, left: 8, right: 8};
+const IDLE_PLAYBACK = {path: '', positionMs: 0, durationMs: 0, isPlaying: false};
 
-// Primitive message props let unchanged rows skip rendering after a timeline reload.
-const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
-  imageUri = '', mediaDurationMs = 0, isPlayed = false, transactionRequestData = '',
-  currencySymbol = '₹', deliveryStatusValue,
-  isSent, isSelected, isSelectionMode, showDate, timelineSpacing,
-  styles, colors, enterSelectionMode, toggleMessageSelection, onRetry,
-  onImagePress, onVoicePlayed, onSlipPress, ownerId, receiverId, conversationId}) => {
-  const parsedParchii = useMemo(
-    () => (messageType === 'parchii' ? parseParchiiPayload(transactionRequestData) : null),
-    [messageType, transactionRequestData],
-  );
-  const [imageMissing, setImageMissing] = useState(
-    () => messageType === 'image' && getCachedMediaAvailability(imageUri) === false,
-  );
-  const [voiceMissing, setVoiceMissing] = useState(
-    () => messageType === 'voice' && getCachedMediaAvailability(imageUri) === false,
-  );
-  const [playbackState, setPlaybackState] = useState({
-    path: '',
-    positionMs: 0,
-    durationMs: 0,
-    isPlaying: false,
-  });
-  const resolvedImageUri = messageType === 'image' ? toMediaFileUri(imageUri) : null;
-  const resolvedVoiceAbsPath = messageType === 'voice' ? toAbsoluteMediaPath(imageUri) : '';
-  const showCaption =
-    (messageType === 'text' ||
-      (messageType === 'image' && Boolean(String(text || '').trim()) && String(text || '').trim() !== 'Photo') ||
-      (messageType === 'parchii' && !parsedParchii));
+const FreshSentBubbleContainer = ({style, children}) => {
+  const entry = useSharedValue(0);
 
   useEffect(() => {
-    if (messageType !== 'image' && messageType !== 'voice') {
-      setImageMissing(false);
-      setVoiceMissing(false);
-      return undefined;
-    }
+    entry.value = withTiming(1, {duration: 110});
+  }, [entry]);
+
+  const animatedEntryStyle = useAnimatedStyle(() => ({
+    opacity: entry.value,
+    transform: [
+      {translateY: (1 - entry.value) * 10},
+      {scale: 0.97 + entry.value * 0.03},
+    ],
+  }));
+
+  return <Reanimated.View style={[style, animatedEntryStyle]}>{children}</Reanimated.View>;
+};
+
+const ImageBubbleContent = React.memo(function ImageBubbleContent({
+  imageUri,
+  isSent,
+  colors,
+  onLongPress,
+  onPress,
+}) {
+  const [imageMissing, setImageMissing] = useState(
+    () => getCachedMediaAvailability(imageUri) === false,
+  );
+  const resolvedImageUri = toMediaFileUri(imageUri);
+
+  useEffect(() => {
     const cached = getCachedMediaAvailability(imageUri);
-    const isMissing = cached === false;
-    if (messageType === 'image') {
-      setImageMissing(isMissing);
-    } else {
-      setVoiceMissing(isMissing);
-    }
+    setImageMissing(cached === false);
     if (cached !== null || !imageUri) {
       return undefined;
     }
     let cancelled = false;
     mediaFileExists(imageUri).then(exists => {
-      if (cancelled) {
-        return;
-      }
-      if (messageType === 'image') {
+      if (!cancelled) {
         setImageMissing(!exists);
-      } else {
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageUri]);
+
+  const handleImageError = useCallback(() => {
+    if (imageUri) {
+      markMediaAvailability(imageUri, false);
+    }
+    setImageMissing(true);
+  }, [imageUri]);
+
+  if (resolvedImageUri && !imageMissing) {
+    return (
+      <TouchableOpacity
+        activeOpacity={0.9}
+        style={localBubbleStyles.imageWrap}
+        onLongPress={onLongPress}
+        onPress={onPress}>
+        <Image
+          source={{uri: resolvedImageUri}}
+          style={localBubbleStyles.image}
+          resizeMode="cover"
+          onError={handleImageError}
+        />
+      </TouchableOpacity>
+    );
+  }
+  return (
+    <View
+      style={[
+        localBubbleStyles.imageMissingWrap,
+        {
+          backgroundColor: isSent
+            ? 'rgba(255,255,255,0.12)'
+            : colors.surfaceMuted || 'rgba(0,0,0,0.05)',
+        },
+      ]}>
+      <Icon
+        name="image-outline"
+        size={22}
+        color={isSent ? 'rgba(255,255,255,0.85)' : colors.text.secondary}
+      />
+      <Text
+        style={[
+          localBubbleStyles.missingText,
+          isSent && {color: 'rgba(255,255,255,0.85)'},
+        ]}>
+        Photo unavailable
+      </Text>
+    </View>
+  );
+});
+
+const VoiceBubbleContent = React.memo(function VoiceBubbleContent({
+  messageId,
+  imageUri,
+  mediaDurationMs,
+  isSent,
+  isPlayed,
+  isSelectionMode,
+  colors,
+  onLongPress,
+  onToggleSelection,
+  onVoicePlayed,
+}) {
+  const [voiceMissing, setVoiceMissing] = useState(
+    () => getCachedMediaAvailability(imageUri) === false,
+  );
+  const [playbackState, setPlaybackState] = useState(IDLE_PLAYBACK);
+  const resolvedVoiceAbsPath = toAbsoluteMediaPath(imageUri);
+
+  useEffect(() => {
+    const cached = getCachedMediaAvailability(imageUri);
+    setVoiceMissing(cached === false);
+    if (cached !== null || !imageUri) {
+      return undefined;
+    }
+    let cancelled = false;
+    mediaFileExists(imageUri).then(exists => {
+      if (!cancelled) {
         setVoiceMissing(!exists);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [messageType, imageUri]);
+  }, [imageUri]);
 
   useEffect(() => {
-    if (messageType !== 'voice' || !resolvedVoiceAbsPath) {
-      setPlaybackState(prev =>
-        prev.path || prev.isPlaying || prev.positionMs > 0
-          ? {path: '', positionMs: 0, durationMs: 0, isPlaying: false}
-          : prev,
-      );
+    if (!resolvedVoiceAbsPath) {
+      setPlaybackState(IDLE_PLAYBACK);
       return undefined;
     }
     return subscribeVoicePlayback(next => {
@@ -111,137 +181,367 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
         );
       }
     });
-  }, [messageType, resolvedVoiceAbsPath]);
-  const timeLabel = useMemo(() => new Date(timestamp).toLocaleTimeString('en-IN', {
-    hour: '2-digit', minute: '2-digit',
-  }), [timestamp]);
-  const dateLabel = useMemo(() => showDate ? new Date(timestamp).toLocaleDateString('en-IN', {
-    day: '2-digit', month: 'short', year: 'numeric',
-  }) : '', [timestamp, showDate]);
-    // Sent-bubble tone: 0 = sending/sent (gray), 1 = delivered (dark blue), 2 = read (dark green).
-    const {status, tone: sentTone, icon: tickIconName, bubbleColor: tickBubbleColor} =
-      getChatStatusIndicator(deliveryStatusValue, colors.text.light);
+  }, [resolvedVoiceAbsPath]);
 
-    const toneBackgrounds = [
-      styles.chatBubbleSentPending.backgroundColor,
-      styles.chatBubbleSentDelivered.backgroundColor,
-      styles.chatBubbleSentRead.backgroundColor,
-    ];
-    const toneBorders = [
-      styles.chatBubbleSentPending.borderColor,
-      styles.chatBubbleSentDelivered.borderColor,
-      styles.chatBubbleSentRead.borderColor,
-    ];
-
-    const isFreshSend = useRef(
-      isSent && !status.failed && Date.now() - Number(timestamp || 0) < FRESH_SEND_WINDOW_MS,
-    ).current;
-    const toneProgress = useSharedValue(sentTone);
-    const entry = useSharedValue(isFreshSend ? 0 : 1);
-    const tickScale = useSharedValue(1);
-    const previousTone = useRef(sentTone);
-
-    useEffect(() => {
-      if (isFreshSend) {
-        entry.value = withTiming(1, {duration: 110});
+  const handleVoiceTogglePress = useCallback(async () => {
+    if (isSelectionMode) {
+      onToggleSelection?.(messageId);
+      return;
+    }
+    const res = await toggleVoicePlayback(imageUri);
+    if (res?.ok) {
+      if (!isSent && !isPlayed) {
+        onVoicePlayed?.(messageId);
       }
-      // Entry runs once per mount only.
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    } else if (res?.reason === 'missing_file') {
+      setVoiceMissing(true);
+    }
+  }, [imageUri, isPlayed, isSelectionMode, isSent, messageId, onToggleSelection, onVoicePlayed]);
 
-    useEffect(() => {
-      if (previousTone.current === sentTone) return;
-      previousTone.current = sentTone;
-      toneProgress.value = withTiming(sentTone, {duration: 300});
-      tickScale.value = withSequence(
-        withTiming(1.3, {duration: 120}),
-        withSpring(1, {damping: 10, stiffness: 220}),
-      );
-    }, [sentTone, toneProgress, tickScale]);
-
-    const applyTone = isSent && !isSelected;
-    const animatedBubbleStyle = useAnimatedStyle(() => {
-      const style = {
-        opacity: entry.value,
-        transform: [
-          {translateY: (1 - entry.value) * 10},
-          {scale: 0.97 + entry.value * 0.03},
-        ],
-      };
-      if (applyTone) {
-        style.backgroundColor = interpolateColor(toneProgress.value, [0, 1, 2], toneBackgrounds);
-        style.borderColor = interpolateColor(toneProgress.value, [0, 1, 2], toneBorders);
-      }
-      return style;
-    }, [
-      applyTone,
-      toneBackgrounds[0],
-      toneBackgrounds[1],
-      toneBackgrounds[2],
-      toneBorders[0],
-      toneBorders[1],
-      toneBorders[2],
-    ]);
-
-    const animatedTickStyle = useAnimatedStyle(() => ({
-      transform: [{scale: tickScale.value}],
-    }));
-
-    const wrapperSpacingStyle =
-      timelineSpacing === 'grouped'
-        ? styles.timelineItemGrouped
-        : timelineSpacing === 'spaced'
-          ? styles.timelineItemSpaced
-          : null;
-
+  if (voiceMissing || !resolvedVoiceAbsPath) {
     return (
-      <View style={wrapperSpacingStyle}>
-        {showDate && (
-          <View style={styles.datePill}>
-            <Text style={styles.datePillText}>
-              {dateLabel}
-            </Text>
-          </View>
-        )}
+      <View style={localBubbleStyles.missingWrap}>
+        <Icon
+          name="mic-off-outline"
+          size={16}
+          color={isSent ? 'rgba(255,255,255,0.85)' : colors.text.secondary}
+        />
+        <Text
+          style={[
+            localBubbleStyles.missingText,
+            isSent && {color: 'rgba(255,255,255,0.85)'},
+          ]}>
+          Audio unavailable
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={localBubbleStyles.voiceRow}>
+      <TouchableOpacity
+        activeOpacity={0.8}
+        hitSlop={VOICE_HIT_SLOP}
+        style={[
+          localBubbleStyles.voicePlayBtn,
+          {backgroundColor: isSent ? 'rgba(255,255,255,0.2)' : colors.surfaceMuted},
+        ]}
+        onLongPress={onLongPress}
+        onPress={handleVoiceTogglePress}>
+        <Icon
+          name={playbackState.isPlaying ? 'pause' : 'play'}
+          size={16}
+          color={isSent ? '#FFFFFF' : !isPlayed ? '#16A34A' : colors.primary}
+        />
+      </TouchableOpacity>
+      <View style={localBubbleStyles.voiceTrackWrap}>
+        <View
+          style={[
+            localBubbleStyles.voiceTrackBg,
+            {backgroundColor: isSent ? 'rgba(255,255,255,0.28)' : colors.border},
+          ]}>
+          <View
+            style={[
+              localBubbleStyles.voiceTrackFill,
+              {
+                backgroundColor: isSent
+                  ? '#FFFFFF'
+                  : !isPlayed
+                    ? '#16A34A'
+                    : colors.primary,
+                width: `${Math.min(
+                  100,
+                  Math.round(
+                    ((playbackState.positionMs || 0) /
+                      Math.max(1, playbackState.durationMs || mediaDurationMs || 1)) *
+                      100,
+                  ),
+                )}%`,
+              },
+            ]}
+          />
+        </View>
+        <View style={localBubbleStyles.voiceMetaRow}>
+          <Text
+            style={[
+              localBubbleStyles.voiceDuration,
+              {color: isSent ? 'rgba(255,255,255,0.88)' : colors.text.secondary},
+            ]}>
+            {formatVoiceDuration(
+              playbackState.isPlaying || playbackState.positionMs > 0
+                ? playbackState.positionMs
+                : playbackState.durationMs || mediaDurationMs,
+            )}
+          </Text>
+          {!isSent && !isPlayed ? (
+            <View style={localBubbleStyles.voiceUnplayedDot} />
+          ) : null}
+        </View>
+      </View>
+    </View>
+  );
+});
+
+const LedgerMessageBubble = ({
+  messageId,
+  timestamp,
+  text,
+  messageType = 'text',
+  imageUri = '',
+  mediaDurationMs = 0,
+  isPlayed = false,
+  isEdited = false,
+  transactionRequestData = '',
+  preParsedParchii,
+  preFormattedTimeLabel,
+  preFormattedDateLabel,
+  replyToMessageId = '',
+  replyToText = '',
+  replyToSenderLabel = '',
+  replyToMessageType = '',
+  isHighlighted = false,
+  isSwiping = false,
+  activeSwipeX = null,
+  onRegisterSwipeTouch,
+  currencySymbol = '₹',
+  deliveryStatusValue,
+  isSent,
+  isSelected,
+  isSelectionMode,
+  showDate,
+  timelineSpacing,
+  styles,
+  colors,
+  enterSelectionMode,
+  toggleMessageSelection,
+  onRetry,
+  onImagePress,
+  onVoicePlayed,
+  onSlipPress,
+  onSwipeReply,
+  onReplyQuotePress,
+  onSingleTapMessage,
+  ownerId,
+  receiverId,
+  conversationId,
+}) => {
+  const parsedParchii = useMemo(() => {
+    if (preParsedParchii !== undefined) {
+      return preParsedParchii;
+    }
+    return messageType === 'parchii' ? parseParchiiPayload(transactionRequestData) : null;
+  }, [messageType, preParsedParchii, transactionRequestData]);
+
+  const slipStatusMeta = useMemo(
+    () =>
+      parsedParchii
+        ? getSlipStatusMeta({
+            payload: parsedParchii,
+            isSender: isSent,
+            hasSourceUser: true,
+          })
+        : null,
+    [parsedParchii, isSent],
+  );
+
+  const resolvedImageUri = messageType === 'image' ? toMediaFileUri(imageUri) : null;
+  const trimmedCaption = String(text || '').trim();
+  const showCaption =
+    messageType === 'text' ||
+    (messageType === 'image' && Boolean(trimmedCaption) && trimmedCaption !== 'Photo') ||
+    (messageType === 'parchii' && !parsedParchii);
+
+  const timeLabel = useMemo(
+    () =>
+      preFormattedTimeLabel !== undefined
+        ? preFormattedTimeLabel
+        : formatTimelineTime(timestamp),
+    [preFormattedTimeLabel, timestamp],
+  );
+  const dateLabel = useMemo(
+    () =>
+      showDate
+        ? preFormattedDateLabel !== undefined
+          ? preFormattedDateLabel
+          : formatTimelineDate(timestamp)
+        : '',
+    [preFormattedDateLabel, showDate, timestamp],
+  );
+
+  const {
+    status,
+    icon: tickIconName,
+    bubbleColor: tickBubbleColor,
+  } = getChatStatusIndicator(deliveryStatusValue, colors.text.light);
+
+  const prevFreshSendRef = useRef({id: '', value: false});
+  if (prevFreshSendRef.current.id !== messageId) {
+    prevFreshSendRef.current = {
+      id: messageId,
+      value: Boolean(
+        isSent &&
+          !status.failed &&
+          Date.now() - Number(timestamp || 0) < FRESH_SEND_WINDOW_MS,
+      ),
+    };
+  }
+  const isFreshSend = prevFreshSendRef.current.value;
+
+  const latestActionContextRef = useRef(null);
+  latestActionContextRef.current = {
+    messageId,
+    text,
+    messageType,
+    imageUri,
+    mediaDurationMs,
+    transactionRequestData,
+    timestamp,
+    ownerId,
+    receiverId,
+    conversationId,
+    isSent,
+    isPlayed,
+    isSelectionMode,
+    statusFailed: status.failed,
+    parsedParchii,
+    resolvedImageUri,
+    replyToMessageId,
+    enterSelectionMode,
+    toggleMessageSelection,
+    onRetry,
+    onSlipPress,
+    onSingleTapMessage,
+    onReplyQuotePress,
+    onImagePress,
+    onVoicePlayed,
+  };
+
+  const handleLongPressRow = useCallback(() => {
+    const ctx = latestActionContextRef.current;
+    if (ctx?.messageId) {
+      ctx.enterSelectionMode?.(ctx.messageId);
+    }
+  }, []);
+
+  const handlePressRow = useCallback(() => {
+    const ctx = latestActionContextRef.current;
+    if (!ctx) {
+      return;
+    }
+    if (ctx.isSelectionMode) {
+      ctx.toggleMessageSelection?.(ctx.messageId);
+      return;
+    }
+    if (ctx.isSent && ctx.statusFailed && ctx.onRetry) {
+      ctx.onRetry({
+        messageId: ctx.messageId,
+        text: ctx.text,
+        messageType: ctx.messageType,
+        imageUri: ctx.imageUri,
+        mediaDurationMs: ctx.mediaDurationMs,
+        transactionRequestData: ctx.transactionRequestData,
+        pressedAt: ctx.timestamp,
+        ownerId: ctx.ownerId,
+        receiverId: ctx.receiverId,
+        conversationId: ctx.conversationId,
+        consumed: true,
+      });
+      return;
+    }
+    if (ctx.parsedParchii && ctx.onSlipPress) {
+      ctx.onSlipPress({
+        messageId: ctx.messageId,
+        text: ctx.text,
+        transactionRequestData: ctx.transactionRequestData,
+        isSent: ctx.isSent,
+        timestamp: ctx.timestamp,
+      });
+      return;
+    }
+    ctx.onSingleTapMessage?.(ctx.messageId);
+  }, []);
+
+  const handleQuotePress = useCallback(() => {
+    const ctx = latestActionContextRef.current;
+    if (!ctx) return;
+    if (ctx.isSelectionMode) {
+      ctx.toggleMessageSelection?.(ctx.messageId);
+      return;
+    }
+    ctx.onReplyQuotePress?.(ctx.replyToMessageId);
+  }, []);
+
+  const handleImagePress = useCallback(() => {
+    const ctx = latestActionContextRef.current;
+    if (!ctx) return;
+    if (ctx.isSelectionMode) {
+      ctx.toggleMessageSelection?.(ctx.messageId);
+      return;
+    }
+    if (ctx.resolvedImageUri) {
+      ctx.onImagePress?.(ctx.resolvedImageUri);
+    }
+  }, []);
+
+  const handleConfirmSlipPress = useCallback(() => {
+    const ctx = latestActionContextRef.current;
+    if (!ctx) return;
+    if (ctx.isSelectionMode) {
+      ctx.toggleMessageSelection?.(ctx.messageId);
+      return;
+    }
+    ctx.onSlipPress?.({
+      messageId: ctx.messageId,
+      text: ctx.text,
+      transactionRequestData: ctx.transactionRequestData,
+      isSent: ctx.isSent,
+      timestamp: ctx.timestamp,
+    });
+  }, []);
+
+  const wrapperSpacingStyle =
+    timelineSpacing === 'grouped'
+      ? styles.timelineItemGrouped
+      : timelineSpacing === 'spaced'
+        ? styles.timelineItemSpaced
+        : null;
+
+  const bubbleContainerStyle = [
+    styles.chatBubble,
+    isSent ? styles.chatBubbleSent : styles.chatBubbleReceived,
+    isSelected &&
+      (isSent ? styles.chatBubbleSelectedSent : styles.chatBubbleSelectedReceived),
+  ];
+
+  const BubbleWrapper = isFreshSend ? FreshSentBubbleContainer : View;
+
+  return (
+    <View style={wrapperSpacingStyle}>
+      {showDate ? (
+        <View style={styles.datePill}>
+          <Text style={styles.datePillText}>{dateLabel}</Text>
+        </View>
+      ) : null}
+      <SwipeReplyRow
+        enabled={!isSelectionMode && Boolean(onSwipeReply)}
+        isHighlighted={isHighlighted}
+        isSwiping={isSwiping}
+        activeSwipeX={activeSwipeX}
+        resetKey={messageId}
+        primaryColor={colors.primary}
+        swipePayload={messageId}
+        onSwipeReply={onSwipeReply}
+        onRegisterSwipeTouch={onRegisterSwipeTouch}>
         <TapEffect
           style={styles.chatRow}
           accessibilityLabel={isSent ? `${text}. ${status.label}` : text}
-          onLongPress={() => enterSelectionMode(messageId)}
-          onPress={() => {
-            if (!isSelectionMode) {
-              if (isSent && status.failed && onRetry) {
-                onRetry({
-                  messageId,
-                  text,
-                  messageType,
-                  imageUri,
-                  mediaDurationMs,
-                  transactionRequestData,
-                  pressedAt: timestamp,
-                  ownerId,
-                  receiverId,
-                  conversationId,
-                  consumed: true,
-                });
-                return;
-              }
-              if (parsedParchii && onSlipPress) {
-                onSlipPress({
-                  messageId,
-                  text,
-                  transactionRequestData,
-                  isSent,
-                  timestamp,
-                });
-              }
-              return;
-            }
-            toggleMessageSelection(messageId);
-          }}
+          onLongPress={handleLongPressRow}
+          onPress={handlePressRow}
           delayLongPress={250}>
           <View
             style={[
               styles.messageSelectableRow,
+              isSelected && styles.messageSelectableRowSelected,
               isSent ? styles.messageSelectableRowSent : styles.messageSelectableRowReceived,
             ]}>
             {isSelectionMode ? (
@@ -255,149 +555,68 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
                 ) : null}
               </View>
             ) : null}
-            <Reanimated.View
-              style={[
-                styles.chatBubble,
-                isSent ? styles.chatBubbleSent : styles.chatBubbleReceived,
-                isSelected && styles.chatBubbleSelected,
-                animatedBubbleStyle,
-              ]}>
-              {messageType === 'image' ? (
-                resolvedImageUri && !imageMissing ? (
-                  <TouchableOpacity
-                    activeOpacity={0.9}
-                    style={localBubbleStyles.imageWrap}
-                    onLongPress={() => enterSelectionMode(messageId)}
-                    onPress={() => {
-                      if (isSelectionMode) {
-                        toggleMessageSelection(messageId);
-                        return;
-                      }
-                      onImagePress?.(resolvedImageUri);
-                    }}>
-                    <Image
-                      source={{uri: resolvedImageUri}}
-                      style={localBubbleStyles.image}
-                      resizeMode="cover"
-                      onError={() => {
-                        markMediaAvailability(imageUri, false);
-                        setImageMissing(true);
-                      }}
-                    />
-                  </TouchableOpacity>
-                ) : (
-                  <View
+            <BubbleWrapper style={bubbleContainerStyle}>
+              {replyToMessageId ? (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  style={[
+                    localBubbleStyles.quoteBox,
+                    {
+                      backgroundColor: isSent
+                        ? 'rgba(0,0,0,0.16)'
+                        : colors.surfaceMuted || 'rgba(0,0,0,0.06)',
+                      borderLeftColor: isSent ? '#FFFFFF' : colors.primary,
+                    },
+                  ]}
+                  onLongPress={handleLongPressRow}
+                  onPress={handleQuotePress}>
+                  <Text
                     style={[
-                      localBubbleStyles.imageMissingWrap,
-                      {
-                        backgroundColor: isSent
-                          ? 'rgba(255,255,255,0.12)'
-                          : colors.surfaceMuted || 'rgba(0,0,0,0.05)',
-                      },
-                    ]}>
-                    <Icon
-                      name="image-outline"
-                      size={22}
-                      color={isSent ? 'rgba(255,255,255,0.85)' : colors.text.secondary}
-                    />
-                    <Text
-                      style={[
-                        localBubbleStyles.missingText,
-                        isSent && {color: 'rgba(255,255,255,0.85)'},
-                      ]}>
-                      Photo unavailable
-                    </Text>
-                  </View>
-                )
+                      localBubbleStyles.quoteSender,
+                      {color: isSent ? '#FFFFFF' : colors.primary},
+                    ]}
+                    numberOfLines={1}>
+                    {replyToSenderLabel || 'Message'}
+                  </Text>
+                  <Text
+                    style={[
+                      localBubbleStyles.quoteText,
+                      {color: isSent ? 'rgba(255,255,255,0.88)' : colors.text.secondary},
+                    ]}
+                    numberOfLines={2}>
+                    {replyToText ||
+                      (replyToMessageType === 'voice'
+                        ? 'Voice message'
+                        : replyToMessageType === 'image'
+                          ? 'Photo'
+                          : replyToMessageType === 'parchii'
+                            ? 'Slip'
+                            : 'Message')}
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
+              {messageType === 'image' ? (
+                <ImageBubbleContent
+                  imageUri={imageUri}
+                  isSent={isSent}
+                  colors={colors}
+                  onLongPress={handleLongPressRow}
+                  onPress={handleImagePress}
+                />
               ) : null}
               {messageType === 'voice' ? (
-                voiceMissing || !resolvedVoiceAbsPath ? (
-                  <View style={localBubbleStyles.missingWrap}>
-                    <Icon
-                      name="mic-off-outline"
-                      size={16}
-                      color={isSent ? 'rgba(255,255,255,0.85)' : colors.text.secondary}
-                    />
-                    <Text
-                      style={[
-                        localBubbleStyles.missingText,
-                        isSent && {color: 'rgba(255,255,255,0.85)'},
-                      ]}>
-                      Audio unavailable
-                    </Text>
-                  </View>
-                ) : (
-                  <TouchableOpacity
-                    activeOpacity={0.85}
-                    style={localBubbleStyles.voiceRow}
-                    onLongPress={() => enterSelectionMode(messageId)}
-                    onPress={async () => {
-                      if (isSelectionMode) {
-                        toggleMessageSelection(messageId);
-                        return;
-                      }
-                      const res = await toggleVoicePlayback(imageUri);
-                      if (res?.ok) {
-                        if (!isSent && !isPlayed) {
-                          onVoicePlayed?.(messageId);
-                        }
-                      } else if (res?.reason === 'missing_file') {
-                        setVoiceMissing(true);
-                      }
-                    }}>
-                    <View
-                      style={[
-                        localBubbleStyles.voicePlayBtn,
-                        {backgroundColor: isSent ? 'rgba(255,255,255,0.2)' : colors.surfaceMuted},
-                      ]}>
-                      <Icon
-                        name={playbackState.isPlaying ? 'pause' : 'play'}
-                        size={16}
-                        color={isSent ? '#FFFFFF' : (!isPlayed ? '#16A34A' : colors.primary)}
-                      />
-                    </View>
-                    <View style={localBubbleStyles.voiceTrackWrap}>
-                      <View
-                        style={[
-                          localBubbleStyles.voiceTrackBg,
-                          {backgroundColor: isSent ? 'rgba(255,255,255,0.28)' : colors.border},
-                        ]}>
-                        <View
-                          style={[
-                            localBubbleStyles.voiceTrackFill,
-                            {
-                              backgroundColor: isSent ? '#FFFFFF' : (!isPlayed ? '#16A34A' : colors.primary),
-                              width: `${Math.min(
-                                100,
-                                Math.round(
-                                  ((playbackState.positionMs || 0) /
-                                    Math.max(1, playbackState.durationMs || mediaDurationMs || 1)) *
-                                    100,
-                                ),
-                              )}%`,
-                            },
-                          ]}
-                        />
-                      </View>
-                      <View style={localBubbleStyles.voiceMetaRow}>
-                        <Text
-                          style={[
-                            localBubbleStyles.voiceDuration,
-                            {color: isSent ? 'rgba(255,255,255,0.88)' : colors.text.secondary},
-                          ]}>
-                          {formatVoiceDuration(
-                            playbackState.isPlaying || playbackState.positionMs > 0
-                              ? playbackState.positionMs
-                              : playbackState.durationMs || mediaDurationMs,
-                          )}
-                        </Text>
-                        {!isSent && !isPlayed ? (
-                          <View style={localBubbleStyles.voiceUnplayedDot} />
-                        ) : null}
-                      </View>
-                    </View>
-                  </TouchableOpacity>
-                )
+                <VoiceBubbleContent
+                  messageId={messageId}
+                  imageUri={imageUri}
+                  mediaDurationMs={mediaDurationMs}
+                  isSent={isSent}
+                  isPlayed={isPlayed}
+                  isSelectionMode={isSelectionMode}
+                  colors={colors}
+                  onLongPress={handleLongPressRow}
+                  onToggleSelection={toggleMessageSelection}
+                  onVoicePlayed={onVoicePlayed}
+                />
               ) : null}
               {parsedParchii ? (
                 <View style={localBubbleStyles.parchiiWrap}>
@@ -508,7 +727,7 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
                     </Text>
                   </View>
                   <View style={localBubbleStyles.parchiiFooterRow}>
-                    {parsedParchii.confirmedByReceiver ? (
+                    {slipStatusMeta?.kind === 'confirmed' ? (
                       <View style={localBubbleStyles.parchiiStatusRow}>
                         <Icon
                           name="checkmark-circle"
@@ -520,24 +739,41 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
                             localBubbleStyles.parchiiStatusText,
                             {color: isSent ? '#A7F3D0' : colors.success},
                           ]}>
-                          Confirmed
+                          {slipStatusMeta.label}
                         </Text>
                       </View>
-                    ) : !isSent ? (
-                      <Text
-                        style={[
-                          localBubbleStyles.parchiiStatusText,
-                          {color: colors.primary},
-                        ]}>
-                        Tap to view & confirm
-                      </Text>
+                    ) : slipStatusMeta?.kind === 'confirm_required' ? (
+                      <View style={localBubbleStyles.parchiiConfirmBlock}>
+                        <TouchableOpacity
+                          activeOpacity={0.85}
+                          style={[
+                            localBubbleStyles.parchiiConfirmBtn,
+                            {backgroundColor: colors.primary},
+                          ]}
+                          onPress={handleConfirmSlipPress}>
+                          <Text
+                            style={[
+                              localBubbleStyles.parchiiConfirmBtnText,
+                              {color: colors.onPrimary || colors.white},
+                            ]}>
+                            {slipStatusMeta.label}
+                          </Text>
+                        </TouchableOpacity>
+                        <Text
+                          style={[
+                            localBubbleStyles.parchiiConfirmSubText,
+                            {color: colors.text.secondary},
+                          ]}>
+                          {slipStatusMeta.subLabel}
+                        </Text>
+                      </View>
                     ) : (
                       <Text
                         style={[
                           localBubbleStyles.parchiiStatusText,
                           {color: 'rgba(255,255,255,0.78)'},
                         ]}>
-                        Tap to view / edit
+                        {slipStatusMeta?.label || 'Tap to view / edit'}
                       </Text>
                     )}
                     {parsedParchii.editedAt > 0 ? (
@@ -553,35 +789,69 @@ const LedgerMessageBubble = ({messageId, timestamp, text, messageType = 'text',
                 </View>
               ) : null}
               {showCaption ? (
-                <Text style={[styles.chatMessageText, isSent && styles.chatMessageTextSent]}>{text}</Text>
+                <Text style={[styles.chatMessageText, isSent && styles.chatMessageTextSent]}>
+                  {text}
+                </Text>
               ) : null}
               {isSent && status.failed ? (
                 <Text style={[styles.chatTime, {color: '#FECACA'}]}>Failed · tap to retry</Text>
               ) : null}
-              <View style={styles.chatMetaRow}>
-                <Text style={[styles.chatTime, isSent && styles.chatTimeSent]}>
-                  {timeLabel}
-                </Text>
+              <View
+                style={[
+                  styles.chatMetaRow,
+                  messageType === 'image' && localBubbleStyles.imageMetaSpacer,
+                ]}>
+                {isEdited ? (
+                  <Text
+                    style={[
+                      styles.chatTime,
+                      isSent && styles.chatTimeSent,
+                      localBubbleStyles.editedMetaText,
+                    ]}>
+                    edited
+                  </Text>
+                ) : null}
+                <Text style={[styles.chatTime, isSent && styles.chatTimeSent]}>{timeLabel}</Text>
                 {isSent && tickIconName ? (
-                  <Reanimated.View style={animatedTickStyle}>
-                    <Icon
-                      name={tickIconName}
-                      size={13}
-                      color={tickBubbleColor || '#FFFFFF'}
-                      style={styles.chatTickIcon}
-                    />
-                  </Reanimated.View>
+                  <Icon
+                    name={tickIconName}
+                    size={13}
+                    color={tickBubbleColor || '#FFFFFF'}
+                    style={styles.chatTickIcon}
+                  />
                 ) : null}
               </View>
-            </Reanimated.View>
+            </BubbleWrapper>
           </View>
         </TapEffect>
-      </View>
-    );
-
+      </SwipeReplyRow>
+    </View>
+  );
 };
 
 const localBubbleStyles = StyleSheet.create({
+  imageMetaSpacer: {
+    paddingTop: 4,
+  },
+  editedMetaText: {
+    fontStyle: 'italic',
+    marginRight: 2,
+  },
+  quoteBox: {
+    borderLeftWidth: 3,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    marginBottom: 6,
+  },
+  quoteSender: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  quoteText: {
+    fontSize: 12,
+    marginTop: 1,
+  },
   imageWrap: {
     borderRadius: 10,
     overflow: 'hidden',
@@ -722,6 +992,24 @@ const localBubbleStyles = StyleSheet.create({
   parchiiStatusText: {
     fontSize: 10,
     fontWeight: '600',
+  },
+  parchiiConfirmBlock: {
+    alignItems: 'flex-start',
+    gap: 4,
+    paddingTop: 2,
+  },
+  parchiiConfirmBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  parchiiConfirmBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  parchiiConfirmSubText: {
+    fontSize: 12,
+    fontWeight: '500',
   },
   parchiiEditedTag: {
     fontSize: 10,

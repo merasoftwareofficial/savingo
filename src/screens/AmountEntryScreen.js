@@ -15,7 +15,6 @@ import {
   ScrollView,
   DeviceEventEmitter,
 } from 'react-native';
-import {CommonActions} from '@react-navigation/native';
 import {Picker} from '@react-native-picker/picker';
 import Icon from 'react-native-vector-icons/Ionicons';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -171,18 +170,15 @@ const AmountEntryScreen = ({route, navigation}) => {
     NOTE_INPUT_SINGLE_LINE_HEIGHT,
   );
   const [withdrawReceiptUri, setWithdrawReceiptUri] = useState('');
-  const isLedgerFlowFlag = Boolean(ledgerAction);
   const [entryDate, setEntryDate] = useState(() => {
-    if (!isLedgerFlowFlag) {
-      const sessionDate = getSessionBackDate();
-      if (sessionDate) {
-        return sessionDate;
-      }
+    const sessionDate = getSessionBackDate();
+    if (sessionDate) {
+      return sessionDate;
     }
     return initialEntryDate ? new Date(initialEntryDate) : new Date();
   });
   const [scheduleApplied, setScheduleApplied] = useState(
-    () => !isLedgerFlowFlag && Boolean(getSessionBackDate()),
+    () => Boolean(getSessionBackDate()),
   );
   const [schedulePopupVisible, setSchedulePopupVisible] = useState(false);
   const [repeatType, setRepeatType] = useState('Once');
@@ -448,38 +444,10 @@ const AmountEntryScreen = ({route, navigation}) => {
   };
 
   const sendResultAndGoBack = payload => {
+    navigation.goBack();
     if (payload?.action === 'paid' || payload?.action === 'get') {
       DeviceEventEmitter.emit('ledger:amountEntryResult', payload);
     }
-    let didSet = false;
-    if (prevRouteKey) {
-      try {
-        navigation.dispatch(
-          CommonActions.setParams({
-            params: {amountEntryResult: payload},
-            source: prevRouteKey,
-          }),
-        );
-        didSet = true;
-      } catch (error) {
-        console.warn('Failed to set params on prev route:', error);
-      }
-    }
-
-    if (!didSet) {
-      const state = navigation.getState?.();
-      const routes = state?.routes ?? [];
-      const prevRoute = routes.length > 1 ? routes[routes.length - 2] : null;
-      if (prevRoute?.name) {
-        navigation.navigate({
-          name: prevRoute.name,
-          params: {amountEntryResult: payload},
-          merge: true,
-        });
-      }
-    }
-
-    navigation.goBack();
   };
 
   const emitDashboardDataChanged = useCallback(
@@ -1546,7 +1514,7 @@ const AmountEntryScreen = ({route, navigation}) => {
     const start = new Date();
     start.setHours(0, 0, 0, 0);
     start.setDate(start.getDate() - 365);
-    const totalDays = 730;
+    const totalDays = isLedgerFlow ? 365 : 730;
     const items = [];
     for (let i = 0; i <= totalDays; i += 1) {
       const d = new Date(start);
@@ -1554,7 +1522,7 @@ const AmountEntryScreen = ({route, navigation}) => {
       items.push(d);
     }
     return items;
-  }, []);
+  }, [isLedgerFlow]);
 
   const isSameDate = (a, b) =>
     a.getFullYear() === b.getFullYear() &&
@@ -1587,30 +1555,37 @@ const AmountEntryScreen = ({route, navigation}) => {
     if (!value) {
       return value;
     }
-    const base = new Date(value);
-    const minute = base.getMinutes();
-    base.setMinutes(minute - (minute % 5), 0, 0);
+    let base = new Date(value);
+    if (isLedgerFlow && base.getTime() > Date.now()) {
+      base = new Date();
+    }
+    base.setSeconds(0, 0);
     return base;
   };
 
   const pickerValue = draftEntryDate ?? entryDate;
+  const isPickerToday = isSameDate(pickerValue, now);
+  const pickerHour = pickerValue.getHours();
   const hourOptions = useMemo(() => {
+    const maxHour = isLedgerFlow && isPickerToday ? nowHour : 23;
     const items = [];
-    for (let hour = 0; hour <= 23; hour += 1) {
+    for (let hour = 0; hour <= maxHour; hour += 1) {
       const label = String(hour).padStart(2, '0');
       items.push({hour, label});
     }
     return items;
-  }, []);
+  }, [isLedgerFlow, isPickerToday, nowHour]);
 
   const minuteOptions = useMemo(() => {
+    const maxMinute =
+      isLedgerFlow && isPickerToday && pickerHour === nowHour ? nowMinute : 59;
     const items = [];
-    for (let minute = 0; minute <= 59; minute += 5) {
+    for (let minute = 0; minute <= maxMinute; minute += 1) {
       const label = String(minute).padStart(2, '0');
       items.push({minute, label});
     }
     return items;
-  }, []);
+  }, [isLedgerFlow, isPickerToday, pickerHour, nowHour, nowMinute]);
 
   const findDateIndex = useCallback(
     target =>
@@ -1781,14 +1756,15 @@ const AmountEntryScreen = ({route, navigation}) => {
 
   const handleScheduleDone = () => {
     if (draftEntryDate) {
-      const resolvedDate = clampToNow(new Date(draftEntryDate));
+      let resolvedDate = clampToNow(new Date(draftEntryDate));
+      if (isLedgerFlow && resolvedDate.getTime() > Date.now()) {
+        resolvedDate = clampToNow(new Date());
+      }
       setEntryDate(resolvedDate);
-      if (!isLedgerFlow) {
-        if (!isFutureEntryDate(resolvedDate)) {
-          setSessionBackDate(resolvedDate);
-        } else {
-          clearSessionBackDate();
-        }
+      if (!isFutureEntryDate(resolvedDate)) {
+        setSessionBackDate(resolvedDate);
+      } else {
+        clearSessionBackDate();
       }
     }
     setRepeatType(draftRepeatType);
@@ -1811,9 +1787,7 @@ const AmountEntryScreen = ({route, navigation}) => {
 
   const scheduleCtaLabel = scheduleApplied
     ? `${formatDateDisplay(entryDate)} ${formatTimeDisplay(entryDate)}`
-    : !isLedgerFlow
-    ? 'Create Back-Date Entry'
-    : 'Schedule';
+    : 'Create Back-Date Entry';
 
   const scheduleDoneLabel = `Set at ${formatDateDisplay(pickerValue)} ${formatTimeDisplay(
     pickerValue,
@@ -1943,7 +1917,7 @@ const AmountEntryScreen = ({route, navigation}) => {
                 activeOpacity={0.9}>
                 <Text style={styles.scheduleCtaText}>{scheduleCtaLabel}</Text>
               </TouchableOpacity>
-              {!isLedgerFlow && scheduleApplied ? (
+              {scheduleApplied ? (
                 <>
                   <View style={styles.scheduleCtaDivider} />
                   <TouchableOpacity
@@ -2289,7 +2263,7 @@ const AmountEntryScreen = ({route, navigation}) => {
             <Pressable style={styles.scheduleBackdrop} onPress={closeSchedulePopup} />
             <View style={[styles.schedulePanel, {marginBottom: Math.max(insets.bottom, spacing.sm) + 40}]}>
               <View style={styles.scheduleHeader}>
-                {!isLedgerFlow && (scheduleApplied || getSessionBackDate()) ? (
+                {scheduleApplied || Boolean(getSessionBackDate()) ? (
                   <TouchableOpacity
                     onPress={handleResetToToday}
                     style={styles.scheduleResetButton}>
@@ -2449,19 +2423,21 @@ const AmountEntryScreen = ({route, navigation}) => {
                 </View>
               </View>
 
-              <View style={styles.scheduleControls}>
-                <TouchableOpacity
-                  activeOpacity={0.88}
-                  style={styles.repeatChip}
-                  onPress={() => setRepeatMenuVisible(prev => !prev)}>
-                  <Text style={styles.repeatChipText}>{`Repeat: ${draftRepeatType}`}</Text>
-                  <Icon
-                    name={repeatMenuVisible ? 'chevron-up' : 'chevron-down'}
-                    size={16}
-                    color={colors.text.primary}
-                  />
-                </TouchableOpacity>
-              </View>
+              {!isLedgerFlow && (
+                <View style={styles.scheduleControls}>
+                  <TouchableOpacity
+                    activeOpacity={0.88}
+                    style={styles.repeatChip}
+                    onPress={() => setRepeatMenuVisible(prev => !prev)}>
+                    <Text style={styles.repeatChipText}>{`Repeat: ${draftRepeatType}`}</Text>
+                    <Icon
+                      name={repeatMenuVisible ? 'chevron-up' : 'chevron-down'}
+                      size={16}
+                      color={colors.text.primary}
+                    />
+                  </TouchableOpacity>
+                </View>
+              )}
 
               <AmountActionButton
                 label={scheduleDoneLabel}
@@ -2474,38 +2450,40 @@ const AmountEntryScreen = ({route, navigation}) => {
           </View>
         )}
 
-        <DropdownPopup
-          visible={repeatMenuVisible}
-          onClose={() => setRepeatMenuVisible(false)}
-          cardStyle={styles.repeatPopupCard}
-          animationType="fade">
-          <View style={styles.repeatMenu}>
-            {REPEAT_OPTIONS.map(option => {
-              const selected = draftRepeatType === option;
-              return (
-                <TouchableOpacity
-                  key={option}
-                  activeOpacity={0.88}
-                  style={[
-                    styles.repeatMenuItem,
-                    selected && styles.repeatMenuItemSelected,
-                  ]}
-                  onPress={() => {
-                    setDraftRepeatType(option);
-                    setRepeatMenuVisible(false);
-                  }}>
-                  <Text
+        {!isLedgerFlow && (
+          <DropdownPopup
+            visible={repeatMenuVisible}
+            onClose={() => setRepeatMenuVisible(false)}
+            cardStyle={styles.repeatPopupCard}
+            animationType="fade">
+            <View style={styles.repeatMenu}>
+              {REPEAT_OPTIONS.map(option => {
+                const selected = draftRepeatType === option;
+                return (
+                  <TouchableOpacity
+                    key={option}
+                    activeOpacity={0.88}
                     style={[
-                      styles.repeatMenuItemText,
-                      selected && styles.repeatMenuItemTextSelected,
-                    ]}>
-                    {option}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        </DropdownPopup>
+                      styles.repeatMenuItem,
+                      selected && styles.repeatMenuItemSelected,
+                    ]}
+                    onPress={() => {
+                      setDraftRepeatType(option);
+                      setRepeatMenuVisible(false);
+                    }}>
+                    <Text
+                      style={[
+                        styles.repeatMenuItemText,
+                        selected && styles.repeatMenuItemTextSelected,
+                      ]}>
+                      {option}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </DropdownPopup>
+        )}
 
         </View>
       </Pressable>

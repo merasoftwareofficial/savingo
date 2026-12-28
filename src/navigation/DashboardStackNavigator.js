@@ -1,9 +1,9 @@
 import React from 'react';
-import {createStackNavigator} from '@react-navigation/stack';
+import {createNativeStackNavigator} from '@react-navigation/native-stack';
 
 import AllAccountsScreen from '../screens/AllAccountsScreen';
 
-const Stack = createStackNavigator();
+const Stack = createNativeStackNavigator();
 
 const DashboardStackNavigator = ({route}) => {
   const {user, showTutorial} = route.params || {};
@@ -12,7 +12,6 @@ const DashboardStackNavigator = ({route}) => {
     <Stack.Navigator
       screenOptions={{
         headerShown: false,
-        detachInactiveScreens: true,
         animation: 'slide_from_right',
       }}>
       <Stack.Screen

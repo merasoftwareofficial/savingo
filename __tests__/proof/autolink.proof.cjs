@@ -35,16 +35,19 @@ const quick = dbs => ({open: ({name}) => {
 function setup() {
   const dbs = new Map(); const store = new Map();
   const AS = {getItem: async k => store.get(k) ?? null, setItem: async (k, v) => { store.set(k, String(v)); }};
-  const ledgerDb = load('src/services/ledgerDatabase.js', {'react-native-quick-sqlite': quick(dbs)});
+  const ledgerDb = load('src/services/ledgerDatabase.js', {
+    'react-native-quick-sqlite': quick(dbs),
+    './mediaStorageService': {deleteLocalMedia: () => {}},
+    '../utils/parchiiPayload': load('src/utils/parchiiPayload.js', {}),
+  });
   ledgerDb.initLedgerDatabase();
-  const idSvcDeps = new Proxy({}, {has: () => true, get: () => ({})});
   const contactStore = load('src/services/ledgerContactStore.js', {
     '@react-native-async-storage/async-storage': {__esModule: true, default: AS},
     '@react-native-firebase/auth': {__esModule: true, default: () => ({currentUser: {uid: 'me'}})},
     './ledgerDatabase': ledgerDb,
     './chatDatabase': {getConversations: () => [], getLatestMessagePerUser: () => ({})},
     './dbLifecycleManager': {ensureLedgerFeatureDatabasesReady: () => ledgerDb.initLedgerDatabase()},
-    './ledgerDomain/ledgerDomainNormalizer': load('src/services/ledgerDomain/ledgerDomainNormalizer.js', {}),
+    './ledgerChatIdentityService': load('src/services/ledgerChatIdentityService.js', {}),
   });
   const sql = q => dbs.get('ledgerDB.db').prepare(q).all().map(x => ({...x}));
   return {ledgerDb, contactStore, sql, dbs};

@@ -93,9 +93,15 @@ export const initChatDatabase = () => {
       media_duration_ms INTEGER DEFAULT 0,
       media_size_bytes INTEGER DEFAULT 0,
       transaction_request_data TEXT,
+      reply_to_message_id TEXT,
+      reply_to_text TEXT,
+      reply_to_sender_id TEXT,
+      reply_to_message_type TEXT,
       delivery_status TEXT DEFAULT 'pending',
       is_read INTEGER DEFAULT 0,
       is_played INTEGER DEFAULT 0,
+      play_started_at INTEGER DEFAULT 0,
+      play_completed_at INTEGER DEFAULT 0,
       is_deleted INTEGER DEFAULT 0,
       deleted_at INTEGER,
       edit_history TEXT,
@@ -118,6 +124,36 @@ export const initChatDatabase = () => {
   }
   try {
     database.execute(`ALTER TABLE messages ADD COLUMN is_played INTEGER DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN play_started_at INTEGER DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN play_completed_at INTEGER DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN reply_to_message_id TEXT`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN reply_to_text TEXT`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN reply_to_sender_id TEXT`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    database.execute(`ALTER TABLE messages ADD COLUMN reply_to_message_type TEXT`);
   } catch {
     // Column already exists
   }
@@ -155,12 +191,51 @@ export const initChatDatabase = () => {
       owner_uid TEXT NOT NULL,
       message_id TEXT NOT NULL,
       sender_id TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('delivered', 'read')),
+      status TEXT NOT NULL CHECK(status IN ('delivered', 'read', 'play_started', 'play_completed')),
       retry_count INTEGER NOT NULL DEFAULT 0,
       next_retry_at INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (owner_uid, message_id)
+      event_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (owner_uid, message_id, status)
     )
   `);
+
+  try {
+    const schemaRow = database.execute(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'receipt_queue'`,
+    ).rows?._array?.[0];
+    const createSql = String(schemaRow?.sql || '');
+    if (createSql && !createSql.includes('play_started')) {
+      database.execute('BEGIN IMMEDIATE TRANSACTION');
+      try {
+        database.execute(`
+          CREATE TABLE IF NOT EXISTS receipt_queue_v2 (
+            owner_uid TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            sender_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('delivered', 'read', 'play_started', 'play_completed')),
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            next_retry_at INTEGER NOT NULL DEFAULT 0,
+            event_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (owner_uid, message_id, status)
+          )
+        `);
+        database.execute(`
+          INSERT OR IGNORE INTO receipt_queue_v2
+            (owner_uid, message_id, sender_id, status, retry_count, next_retry_at, event_at)
+          SELECT owner_uid, message_id, sender_id, status, retry_count, next_retry_at, 0
+          FROM receipt_queue
+        `);
+        database.execute('DROP TABLE receipt_queue');
+        database.execute('ALTER TABLE receipt_queue_v2 RENAME TO receipt_queue');
+        database.execute('COMMIT');
+      } catch (migrationErr) {
+        database.execute('ROLLBACK');
+        console.warn('receipt_queue migration failed:', migrationErr);
+      }
+    }
+  } catch (checkErr) {
+    console.warn('receipt_queue schema check skipped:', checkErr);
+  }
 
   // Legacy DB migration: add next_retry_at if table already exists without it.
   try {
@@ -366,8 +441,10 @@ export const insertMessage = (messageData) => {
     `INSERT INTO messages
      (message_id, conversation_id, sender_id, receiver_id, message_text,
       message_type, image_uri, media_duration_ms, media_size_bytes,
-      transaction_request_data, delivery_status, is_read, timestamp, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      transaction_request_data, reply_to_message_id, reply_to_text,
+      reply_to_sender_id, reply_to_message_type,
+      delivery_status, is_read, timestamp, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       messageId,
       messageData.conversationId,
@@ -379,6 +456,10 @@ export const insertMessage = (messageData) => {
       Number(messageData.mediaDurationMs) || 0,
       Number(messageData.mediaSizeBytes) || 0,
       messageData.transactionRequestData || null,
+      messageData.replyToMessageId || null,
+      messageData.replyToText || null,
+      messageData.replyToSenderId || null,
+      messageData.replyToMessageType || null,
       messageData.deliveryStatus || 'pending',
       messageData.isRead ? 1 : 0,
       messageData.timestamp || now,
@@ -477,14 +558,62 @@ export const updateMessageStatus = (messageId, status) => {
   );
 };
 
-export const markMessagePlayed = messageId => {
+export const markMessagePlayed = (messageId, playedAt = Date.now()) => {
   const id = String(messageId || '').trim();
   if (!id) {
     return false;
   }
+  const ts = Math.max(0, Number(playedAt) || Date.now());
   const res = getDB().execute(
-    'UPDATE messages SET is_played = 1 WHERE message_id = ? AND COALESCE(is_played, 0) = 0',
-    [id],
+    `UPDATE messages
+     SET is_played = 1,
+         play_started_at = CASE WHEN COALESCE(play_started_at, 0) = 0 THEN ? ELSE play_started_at END
+     WHERE message_id = ? AND (COALESCE(is_played, 0) = 0 OR COALESCE(play_started_at, 0) = 0)`,
+    [ts, id],
+  );
+  return Number(res?.rowsAffected || 0) > 0;
+};
+
+export const markMessagePlayCompleted = (messageId, completedAt = Date.now()) => {
+  const id = String(messageId || '').trim();
+  if (!id) {
+    return false;
+  }
+  const ts = Math.max(0, Number(completedAt) || Date.now());
+  const res = getDB().execute(
+    `UPDATE messages
+     SET is_played = 1,
+         play_started_at = CASE WHEN COALESCE(play_started_at, 0) = 0 THEN ? ELSE play_started_at END,
+         play_completed_at = CASE WHEN COALESCE(play_completed_at, 0) = 0 THEN ? ELSE play_completed_at END
+     WHERE message_id = ? AND (COALESCE(play_completed_at, 0) = 0 OR COALESCE(is_played, 0) = 0)`,
+    [ts, ts, id],
+  );
+  return Number(res?.rowsAffected || 0) > 0;
+};
+
+export const updateMessageVoiceReceipt = (
+  messageId,
+  {playStartedAt = 0, playCompletedAt = 0} = {},
+) => {
+  const id = String(messageId || '').trim();
+  const started = Math.max(0, Number(playStartedAt) || 0);
+  const completed = Math.max(0, Number(playCompletedAt) || 0);
+  if (!id || (!started && !completed)) {
+    return false;
+  }
+  const res = getDB().execute(
+    `UPDATE messages
+     SET is_played = 1,
+         play_started_at = CASE
+           WHEN ? > 0 AND COALESCE(play_started_at, 0) = 0 THEN ?
+           ELSE COALESCE(play_started_at, 0)
+         END,
+         play_completed_at = CASE
+           WHEN ? > 0 AND COALESCE(play_completed_at, 0) = 0 THEN ?
+           ELSE COALESCE(play_completed_at, 0)
+         END
+     WHERE message_id = ?`,
+    [started, started, completed, completed, id],
   );
   return Number(res?.rowsAffected || 0) > 0;
 };
@@ -578,20 +707,42 @@ export const getNextDeliveryRetryAt = ownerUid => {
   return Number(row.next_retry_at) || 0;
 };
 
-export const queueDeliveryReceipt = (ownerUid, senderId, messageId, status) => {
-  if (!ownerUid || !senderId || !messageId || !['delivered', 'read'].includes(status)) {
+export const queueDeliveryReceipt = (
+  ownerUid,
+  senderId,
+  messageId,
+  status,
+  eventAt = Date.now(),
+) => {
+  if (
+    !ownerUid ||
+    !senderId ||
+    !messageId ||
+    !['delivered', 'read', 'play_started', 'play_completed'].includes(status)
+  ) {
     throw new Error('Invalid delivery receipt');
   }
-  getDB().execute(
-    `INSERT INTO receipt_queue (owner_uid, message_id, sender_id, status)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(owner_uid, message_id) DO UPDATE SET
-       next_retry_at = CASE WHEN receipt_queue.status <> 'read' AND excluded.status = 'read'
-         THEN 0 ELSE receipt_queue.next_retry_at END,
-       retry_count = CASE WHEN receipt_queue.status <> 'read' AND excluded.status = 'read'
-         THEN 0 ELSE receipt_queue.retry_count END,
-       status = CASE WHEN receipt_queue.status = 'read' THEN 'read' ELSE excluded.status END`,
-    [ownerUid, messageId, senderId, status],
+  const database = getDB();
+  const resolvedEventAt = Math.max(0, Number(eventAt) || Date.now());
+  if (status === 'delivered') {
+    const hasRead = database.execute(
+      `SELECT 1 FROM receipt_queue WHERE owner_uid = ? AND message_id = ? AND status = 'read' LIMIT 1`,
+      [ownerUid, messageId],
+    ).rows?._array?.length;
+    if (hasRead) {
+      return;
+    }
+  } else if (status === 'read') {
+    database.execute(
+      `DELETE FROM receipt_queue WHERE owner_uid = ? AND message_id = ? AND status = 'delivered'`,
+      [ownerUid, messageId],
+    );
+  }
+  database.execute(
+    `INSERT OR IGNORE INTO receipt_queue
+      (owner_uid, message_id, sender_id, status, event_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [ownerUid, messageId, senderId, status, resolvedEventAt],
   );
 };
 
@@ -608,7 +759,10 @@ export const getMessagesAwaitingRead = (ownerUid, afterId = 0, options = {}) => 
     getDB().execute(
       `SELECT rowid AS id, message_id, conversation_id FROM messages
        WHERE sender_id = ?
-         AND delivery_status IN ('sent', 'delivered')
+         AND (
+           delivery_status IN ('sent', 'delivered')
+           OR (message_type = 'voice' AND COALESCE(play_completed_at, 0) = 0)
+         )
          AND COALESCE(is_deleted, 0) = 0
          AND rowid > ?
          AND timestamp >= ?
@@ -664,7 +818,7 @@ export const updateMessage = (messageId, updates) => {
   const values = [];
 
   if (updates.messageText !== undefined) {
-    // Save edit history
+    // Save edit history only when text actually changes.
     const result = database.execute(
       'SELECT message_text, edit_history FROM messages WHERE message_id = ?',
       [messageId]
@@ -672,17 +826,27 @@ export const updateMessage = (messageId, updates) => {
 
     if (result.rows?._array?.length > 0) {
       const oldMessage = result.rows._array[0];
-      const editHistory = oldMessage.edit_history
-        ? JSON.parse(oldMessage.edit_history)
-        : [];
+      if (String(oldMessage.message_text || '') !== String(updates.messageText || '')) {
+        let editHistory = [];
+        try {
+          editHistory = oldMessage.edit_history
+            ? JSON.parse(oldMessage.edit_history)
+            : [];
+          if (!Array.isArray(editHistory)) {
+            editHistory = [];
+          }
+        } catch {
+          editHistory = [];
+        }
 
-      editHistory.push({
-        text: oldMessage.message_text,
-        editedAt: Date.now(),
-      });
+        editHistory.push({
+          text: oldMessage.message_text,
+          editedAt: Date.now(),
+        });
 
-      fields.push('edit_history = ?');
-      values.push(JSON.stringify(editHistory));
+        fields.push('edit_history = ?');
+        values.push(JSON.stringify(editHistory));
+      }
     }
 
     fields.push('message_text = ?');
@@ -692,6 +856,11 @@ export const updateMessage = (messageId, updates) => {
   if (updates.transactionRequestData !== undefined) {
     fields.push('transaction_request_data = ?');
     values.push(updates.transactionRequestData);
+  }
+
+  if (updates.imageUri !== undefined) {
+    fields.push('image_uri = ?');
+    values.push(updates.imageUri || null);
   }
 
   if (updates.isRead !== undefined) {
@@ -1012,6 +1181,10 @@ export const recoverOutgoingQueue = ownerUid => {
     senderId: row.sender_id, receiverId: row.receiver_id,
     messageText: row.message_text, messageType: row.message_type,
     imageUri: row.image_uri, transactionRequestData: row.transaction_request_data,
+    replyToMessageId: row.reply_to_message_id || null,
+    replyToText: row.reply_to_text || null,
+    replyToSenderId: row.reply_to_sender_id || null,
+    replyToMessageType: row.reply_to_message_type || null,
     mediaDurationMs: Number(row.media_duration_ms) || 0,
     mediaSizeBytes: Number(row.media_size_bytes) || 0,
     timestamp: row.timestamp,
@@ -1215,6 +1388,8 @@ export default {
   getMessageById,
   updateMessageStatus,
   markMessagePlayed,
+  markMessagePlayCompleted,
+  updateMessageVoiceReceipt,
   updateMessage,
   deleteMessage,
   deleteMessagesHard,

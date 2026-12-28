@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useRef} from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {getAuth, onAuthStateChanged} from '@react-native-firebase/auth';
-import {batchSearchUsers} from '../services/userProfileService';
+import {batchSearchUsers, getUserById} from '../services/userProfileService';
 import {
   createConversation,
   getCachedUser,
@@ -78,6 +78,8 @@ const useLedgerChatController = ({
   emitContactUpdate,
   persistDraftContactOnce,
   onCanonicalContactUpgrade,
+  replyTargetRef,
+  onClearReplyTarget,
 }) => {
   const peerUserIdRef = useRef(derivePeerUserId(contact));
   const mapContactPromiseRef = useRef(null);
@@ -524,6 +526,8 @@ const useLedgerChatController = ({
       let user = null;
       let hasPhoneIdentity = false;
 
+      let usedUidRecovery = false;
+
       // Self-contact acts as Saved Notes / self-chat (never stuck in uninstalled state).
       if (isSelfContact) {
         user = {
@@ -535,7 +539,7 @@ const useLedgerChatController = ({
         };
       } else if (lookupPhones.length > 0) {
         hasPhoneIdentity = true;
-        const usersMap = await batchSearchUsers(lookupPhones);
+        const usersMap = await batchSearchUsers(lookupPhones, {throwOnError: true});
         if (isStaleRequest()) {
           return;
         }
@@ -553,29 +557,26 @@ const useLedgerChatController = ({
         });
       }
 
-      // Only fallback to cached contact userId when no phone lookup was possible
-      // and the contact was not explicitly marked uninstalled.
-      if (!user && !hasPhoneIdentity) {
-        const contactUserId = String(contact?.userId || contact?.firebaseUid || '').trim();
-        const contactState = normalizeInstallState(contact?.appInstallState);
-
-        if (contactUserId && contactState !== INSTALL_STATE_UNINSTALLED) {
-          logLedgerIdentityDiag('CONTACT_IDENTITY_FALLBACK', {
-            contactRecordId: String(contactRecordId || ''),
-            contactUserId,
-            hasPhoneIdentity,
-          });
-          user = {
-            userId: contactUserId,
-            firebaseUid: contactUserId,
-            displayName: contact?.displayName || contact?.savedName || 'Contact',
-            appInstallState:
-              contactState === INSTALL_STATE_INSTALLED
-                ? INSTALL_STATE_INSTALLED
-                : INSTALL_STATE_UNKNOWN,
-            photoURL: contact?.photoURL || contact?.photo_url || '',
-          };
+      // Authoritative UID recovery fallback for non-self contacts when phone lookup misses
+      // (phone changed/unlinked/empty) so active app users are never locked into "Invite".
+      if (!user && !isSelfContact && contactPeerId) {
+        const uidUser = await getUserById(contactPeerId, {
+          forceRefresh: true,
+          throwOnError: true,
+        });
+        if (isStaleRequest()) {
+          return;
         }
+        if (uidUser) {
+          usedUidRecovery = true;
+          user = uidUser;
+        }
+        logLedgerIdentityDiag('UID_RECOVERY_RESULT', {
+          contactRecordId: String(contactRecordId || ''),
+          contactPeerId,
+          recovered: Boolean(uidUser),
+          installState: String(uidUser?.appInstallState || '').trim().toLowerCase(),
+        });
       }
 
       // Process resolved user identity
@@ -672,7 +673,13 @@ const useLedgerChatController = ({
           });
         }
         perfLog('mapContact:end', {
-          source: hasPhoneIdentity ? 'phone-lookup' : 'contact-fallback',
+          source: isSelfContact
+            ? 'self-contact'
+            : usedUidRecovery
+              ? 'uid-recovery'
+              : hasPhoneIdentity
+                ? 'phone-lookup'
+                : 'contact-fallback',
           durationMs: Date.now() - mapStartedAt,
         });
       } else {
@@ -749,15 +756,14 @@ const useLedgerChatController = ({
     contact,
     contactRecordId,
     emitContactUpdate,
-    getContactPhone,
     loadCachedChatIdentity,
-    normalizePhoneNumber,
     perfLog,
     perfTraceId,
     resolveAppUserFromContact,
     routeInitialConversationId,
     saveCachedChatIdentity,
     setAppUser,
+    setConversationId,
     setIsAppUser,
     setLoadingChat,
     emitInstalledContactRecovery,
@@ -821,6 +827,18 @@ const useLedgerChatController = ({
     const now = Number(pressedAt) || Date.now();
     const messageId = capturedMessageId || `msg_${now}_${Math.random().toString(36).substr(2, 9)}`;
     activeComposerSendsRef.current.add(messageId);
+    const activeReply = replyTargetRef?.current || null;
+    const replyFields = activeReply?.messageId
+      ? {
+          replyToMessageId: String(activeReply.messageId),
+          replyToText: String(activeReply.previewText || activeReply.text || '').slice(0, 500),
+          replyToSenderId: String(activeReply.senderId || ''),
+          replyToMessageType: String(activeReply.messageType || 'text'),
+        }
+      : {};
+    if (activeReply?.messageId) {
+      onClearReplyTarget?.();
+    }
 
     const optimisticMessage = {
       id: `msg-${messageId}`,
@@ -831,6 +849,14 @@ const useLedgerChatController = ({
         message_text: messageValue,
         sender_id: currentUserId || '',
         receiver_id: appUser.firebaseUid || appUser.userId,
+        ...(replyFields.replyToMessageId
+          ? {
+              reply_to_message_id: replyFields.replyToMessageId,
+              reply_to_text: replyFields.replyToText,
+              reply_to_sender_id: replyFields.replyToSenderId,
+              reply_to_message_type: replyFields.replyToMessageType,
+            }
+          : {}),
         delivery_status: 'sending',
         local_only: true,
         is_read: 0,
@@ -849,6 +875,7 @@ const useLedgerChatController = ({
         contactRecordId: String(contact?.recordID || ''),
         messageText: messageValue,
         messageType: 'text',
+        ...replyFields,
         expectedSenderId: ownerId || currentUserId,
         timestamp: now,
         onPersisted: async () => {
@@ -906,6 +933,8 @@ const useLedgerChatController = ({
         });
         emitContactUpdate(unavailableContact);
         showToast('This user is no longer available on the app', 'error');
+      } else if (error?.code === 'USER_BLOCKED') {
+        showToast('Messaging is unavailable because this contact is blocked', 'error');
       } else {
         showToast('Failed to send message', 'error');
       }
@@ -924,7 +953,7 @@ const useLedgerChatController = ({
     currentUserId,
     emitContactUpdate,
     getContactPhone,
-      normalizePhoneNumber,
+    normalizePhoneNumber,
     perfLog,
     persistDraftContactOnce,
     saveCachedChatIdentity,
@@ -934,8 +963,8 @@ const useLedgerChatController = ({
     showToast,
     applyIdentityPayload,
     buildIdentityPayload,
-    buildHydratedIdentityState,
-    onCanonicalContactUpgrade,
+    replyTargetRef,
+    onClearReplyTarget,
   ]);
 
   composerCallbacksRef.current = {handleSendMessage, showToast};
@@ -993,6 +1022,19 @@ const useLedgerChatController = ({
       messageType === 'voice' ? 'audio/ogg' : 'image/jpeg',
     );
 
+    const activeReply = replyTargetRef?.current || null;
+    const replyFields = activeReply?.messageId
+      ? {
+          replyToMessageId: String(activeReply.messageId),
+          replyToText: String(activeReply.previewText || activeReply.text || '').slice(0, 500),
+          replyToSenderId: String(activeReply.senderId || ''),
+          replyToMessageType: String(activeReply.messageType || 'text'),
+        }
+      : {};
+    if (activeReply?.messageId) {
+      onClearReplyTarget?.();
+    }
+
     const optimisticMessage = {
       id: `msg-${messageId}`,
       type: 'message',
@@ -1006,6 +1048,14 @@ const useLedgerChatController = ({
         media_size_bytes: Number(mediaSizeBytes) || 0,
         sender_id: currentUserId || '',
         receiver_id: receiverId,
+        ...(replyFields.replyToMessageId
+          ? {
+              reply_to_message_id: replyFields.replyToMessageId,
+              reply_to_text: replyFields.replyToText,
+              reply_to_sender_id: replyFields.replyToSenderId,
+              reply_to_message_type: replyFields.replyToMessageType,
+            }
+          : {}),
         delivery_status: 'sending',
         local_only: true,
         is_read: 0,
@@ -1029,6 +1079,7 @@ const useLedgerChatController = ({
         mediaMimeType,
         mediaDurationMs: Number(mediaDurationMs) || 0,
         mediaSizeBytes: Number(mediaSizeBytes) || 0,
+        ...replyFields,
         expectedSenderId: currentUserId,
         timestamp: now,
         onPersisted: async () => {
@@ -1048,7 +1099,9 @@ const useLedgerChatController = ({
             : item,
         ),
       );
-      if (error?.code === 'RECEIVER_UNAVAILABLE') {
+      if (error?.code === 'USER_BLOCKED') {
+        showToast?.('Messaging is unavailable because this contact is blocked', 'error');
+      } else if (error?.code === 'RECEIVER_UNAVAILABLE') {
         setIsAppUser(false);
         setAppUser(null);
         showToast?.('This user is no longer available on Savingo.', 'error');
@@ -1056,7 +1109,7 @@ const useLedgerChatController = ({
         showToast?.(error?.message || 'Failed to send media. Tap to retry.', 'error');
       }
     }
-  }, [appUser, contact, currentUserId, persistDraftContactOnce, setAppUser, setIsAppUser, setUnifiedTimeline, showToast]);
+  }, [appUser, contact, currentUserId, onClearReplyTarget, persistDraftContactOnce, replyTargetRef, setAppUser, setIsAppUser, setUnifiedTimeline, showToast]);
 
   const handleSendParchiiMessage = useCallback(async ({
     conversationId: targetConversationId,
@@ -1079,7 +1132,7 @@ const useLedgerChatController = ({
         String(retryMessageId || '').trim() ||
         `msg_${now}_${Math.random().toString(36).substr(2, 9)}`;
     const receiverId = appUser.firebaseUid || appUser.userId;
-    const messageText = String(summaryText || 'Parchii').trim() || 'Parchii';
+    const messageText = String(summaryText || 'Slip').trim() || 'Slip';
 
     const optimisticMessage = {
       id: `msg-${messageId}`,
@@ -1131,12 +1184,14 @@ const useLedgerChatController = ({
             : item,
         ),
       );
-      if (error?.code === 'RECEIVER_UNAVAILABLE') {
+      if (error?.code === 'USER_BLOCKED') {
+        showToast?.('Sync and chat are unavailable because this contact is blocked', 'error');
+      } else if (error?.code === 'RECEIVER_UNAVAILABLE') {
         setIsAppUser(false);
         setAppUser(null);
         showToast?.('This user is no longer available on Savingo.', 'error');
       } else {
-        showToast?.(error?.message || 'Failed to send parchii slip', 'error');
+        showToast?.(error?.message || 'Failed to send slip', 'error');
       }
       return null;
     }

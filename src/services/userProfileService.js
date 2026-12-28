@@ -9,15 +9,19 @@ const normalizeUserResult = user => {
   if (!user) {
     return null;
   }
-  const userId = user.userId || user.firebaseUid || user.id || user._id || '';
-  const phoneNumber = user.phoneNumber || user.mobile || '';
+  const userId = user.userId || user.firebaseUid || user.user_id || user.id || user._id || '';
+  const displayName = user.displayName || user.display_name || user.name || '';
+  const phoneNumber = user.phoneNumber || user.phone_number || user.mobile || '';
+  const photoURL = user.photoURL || user.photo_url || '';
   const appInstallState =
     String(user.appInstallState || user.app_install_state || 'installed').trim().toLowerCase() ||
     'installed';
   return {
     ...user,
     userId,
+    displayName,
     phoneNumber,
+    photoURL,
     appInstallState,
     canReceiveChat: appInstallState !== 'uninstalled',
   };
@@ -177,7 +181,8 @@ export const searchUsers = async (query, limit = 20) => {
  * Batch search users by phone numbers (WhatsApp-style)
  * Returns hash map: { "9876543210": userData, ... }
  */
-export const batchSearchUsers = async (phoneNumbers) => {
+export const batchSearchUsers = async (phoneNumbers, options = {}) => {
+  const throwOnError = options?.throwOnError === true;
   try {
     if (!phoneNumbers || phoneNumbers.length === 0) {
       return {};
@@ -204,6 +209,11 @@ export const batchSearchUsers = async (phoneNumbers) => {
         status: response.status,
         error: errorText,
       });
+      if (throwOnError) {
+        const err = new Error(`Batch search users failed (${response.status})`);
+        err.status = response.status;
+        throw err;
+      }
       return {};
     }
 
@@ -249,6 +259,9 @@ export const batchSearchUsers = async (phoneNumbers) => {
     return data.users || {};
   } catch (error) {
     console.error('Batch search users error:', error);
+    if (throwOnError) {
+      throw error;
+    }
     return {};
   }
 };
@@ -340,19 +353,21 @@ export const getUserByUsername = async (username) => {
 /**
  * Get user profile by userId (via backend API)
  */
-export const getUserById = async (userId) => {
+export const getUserById = async (userId, options = {}) => {
+  const forceRefresh = options?.forceRefresh === true;
+  const throwOnError = options?.throwOnError === true;
   try {
     if (!userId) {
       return null;
     }
 
-    // Check local cache first
-    const cachedUser = getCachedUser(userId);
+    // Check local cache first unless forceRefresh is requested
+    const cachedUser = forceRefresh ? null : getCachedUser(userId);
     if (cachedUser) {
       // Return cached data (check if fresh - less than 1 hour old)
       const oneHourAgo = Date.now() - 60 * 60 * 1000;
       if (cachedUser.cached_at > oneHourAgo) {
-        return cachedUser;
+        return normalizeUserResult(cachedUser);
       }
     }
 
@@ -367,11 +382,19 @@ export const getUserById = async (userId) => {
     });
 
     if (!response.ok) {
+      if (response.status === 404) {
+        return null;
+      }
+      if (throwOnError) {
+        const err = new Error(`Failed to fetch user by ID (${response.status})`);
+        err.status = response.status;
+        throw err;
+      }
       return cachedUser || null; // Return stale cache if available
     }
 
     const data = await parseJsonResponseSafely(response);
-    const user = data.user;
+    const user = normalizeUserResult(data.user);
 
     // Cache user data locally
     if (user) {
@@ -381,8 +404,11 @@ export const getUserById = async (userId) => {
     return user;
   } catch (error) {
     console.error('Error getting user by ID:', error);
+    if (throwOnError) {
+      throw error;
+    }
     // Return cached data if available
-    const cachedUser = getCachedUser(userId);
+    const cachedUser = forceRefresh ? null : getCachedUser(userId);
     return cachedUser || null;
   }
 };

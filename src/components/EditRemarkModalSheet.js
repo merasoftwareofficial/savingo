@@ -1,7 +1,9 @@
-import React, {useEffect, useRef} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Animated,
+  Keyboard,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -21,25 +23,84 @@ const EditRemarkModalSheet = ({
   onSave,
   loading = false,
   multiline = true,
+  title = 'Edit Remark',
   placeholder = 'Remark',
+  saveLabel = 'Save',
+  autoFocus = true,
 }) => {
   const {colors} = useTheme();
   const insets = useSafeAreaInsets();
   const slideAnim = useRef(new Animated.Value(0)).current;
+  const inputRef = useRef(null);
+  const wasVisibleRef = useRef(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const styles = React.useMemo(() => createStyles(colors), [colors]);
 
   useEffect(() => {
     if (!visible) {
+      return undefined;
+    }
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, event => {
+      const nextHeight = Math.max(0, Math.round(event?.endCoordinates?.height || 0));
+      setKeyboardHeight(nextHeight);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) {
+      if (wasVisibleRef.current) {
+        wasVisibleRef.current = false;
+        inputRef.current?.blur?.();
+        Keyboard.dismiss();
+      }
       slideAnim.setValue(0);
+      setKeyboardHeight(0);
       return;
     }
 
+    wasVisibleRef.current = true;
     Animated.timing(slideAnim, {
       toValue: 1,
       duration: 200,
       useNativeDriver: true,
     }).start();
   }, [visible, slideAnim]);
+
+  useEffect(
+    () => () => {
+      if (wasVisibleRef.current) {
+        wasVisibleRef.current = false;
+        Keyboard.dismiss();
+      }
+    },
+    [],
+  );
+
+  const handleModalShow = useCallback(() => {
+    if (!autoFocus) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        inputRef.current?.focus?.();
+      });
+    });
+  }, [autoFocus]);
+
+  const handleClose = useCallback(() => {
+    inputRef.current?.blur?.();
+    Keyboard.dismiss();
+    onClose?.();
+  }, [onClose]);
 
   const sheetAnimatedStyle = {
     transform: [
@@ -52,20 +113,35 @@ const EditRemarkModalSheet = ({
     ],
   };
 
+  if (!visible) {
+    return null;
+  }
+
   return (
     <AppModal
       visible={visible}
-      onRequestClose={onClose}>
-      <View style={styles.modalOverlay}>
+      onShow={handleModalShow}
+      onRequestClose={handleClose}>
+      <View
+        style={[
+          styles.modalOverlay,
+          keyboardHeight > 0 && {paddingBottom: keyboardHeight},
+        ]}>
         <TouchableOpacity
           style={styles.modalBackdrop}
           activeOpacity={1}
-          onPress={onClose}
+          onPress={handleClose}
         />
-        <Animated.View style={[styles.modalSheet, {paddingBottom: Math.max(spacing.xl, insets.bottom + spacing.md)}, sheetAnimatedStyle]}>
+        <Animated.View
+          style={[
+            styles.modalSheet,
+            {paddingBottom: Math.max(spacing.xl, insets.bottom + spacing.md)},
+            sheetAnimatedStyle,
+          ]}>
           <View style={styles.modalHandle} />
-          <Text style={styles.modalTitle}>Edit Remark</Text>
+          <Text style={styles.modalTitle}>{title}</Text>
           <TextInput
+            ref={inputRef}
             style={styles.modalTextInput}
             placeholder={placeholder}
             placeholderTextColor={colors.text.light}
@@ -81,7 +157,7 @@ const EditRemarkModalSheet = ({
             {loading ? (
               <ActivityIndicator color={colors.onPrimary} />
             ) : (
-              <Text style={styles.modalAddButtonText}>Save</Text>
+              <Text style={styles.modalAddButtonText}>{saveLabel}</Text>
             )}
           </TouchableOpacity>
         </Animated.View>
@@ -129,6 +205,8 @@ const createStyles = colors => StyleSheet.create({
     fontSize: fontSize.medium,
     color: colors.text.primary,
     marginBottom: spacing.md,
+    minHeight: 72,
+    maxHeight: 160,
     textAlignVertical: 'top',
   },
   modalAddButton: {

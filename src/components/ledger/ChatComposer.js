@@ -10,7 +10,9 @@ import {
   View,
 } from 'react-native';
 import {AvoidSoftInputView} from 'react-native-avoid-softinput';
+import {TouchableOpacity as GHTouchableOpacity} from 'react-native-gesture-handler';
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
+import Reanimated from 'react-native-reanimated';
 import Icon from 'react-native-vector-icons/Ionicons';
 import ioniconsGlyphs from 'react-native-vector-icons/glyphmaps/Ionicons.json';
 import {fontSize, fontWeight, spacing} from '../../utils/theme';
@@ -25,14 +27,13 @@ import {
 const NativeChatSendButton = requireNativeComponent('ChatSendButton');
 const NativeImeComposerContainer =
   Platform.OS === 'android'
-    ? requireNativeComponent('ImeComposerContainer')
+    ? Reanimated.createAnimatedComponent(requireNativeComponent('ImeComposerContainer'))
     : AvoidSoftInputView;
 const sendGlyph = String.fromCodePoint(ioniconsGlyphs.send);
 const MAX_VOICE_DURATION_MS = 90000;
 
 const ChatComposer = ({
   styles,
-  insetsBottom,
   chatInputRef,
   draftRef,
   sendAllowed,
@@ -44,12 +45,16 @@ const ChatComposer = ({
   showToast,
   avoidOffset,
   onComposerLayout,
+  onSoftInputProgress,
   onSoftInputHeightChange,
   onSoftInputShown,
   onSoftInputHidden,
+  onWindowFocusGain,
   onInputTouchStart,
   onInputFocus,
   onInputBlur,
+  replyTarget,
+  onCancelReply,
 }) => {
   const {colors} = useTheme();
   const [inputTag, setInputTag] = useState(null);
@@ -110,7 +115,7 @@ const ChatComposer = ({
       clearRecordTimer();
       if (recordingActiveRef.current) {
         recordingActiveRef.current = false;
-        void stopVoiceRecording(true);
+        stopVoiceRecording(true).catch(() => {});
       }
     };
   }, [clearRecordTimer]);
@@ -124,7 +129,7 @@ const ChatComposer = ({
     try {
       await startVoiceRecording();
       if (!isMountedRef.current) {
-        void stopVoiceRecording(true);
+        stopVoiceRecording(true).catch(() => {});
         return;
       }
       recordingActiveRef.current = true;
@@ -136,7 +141,7 @@ const ChatComposer = ({
         const elapsed = Date.now() - startedAt;
         setRecordingMs(elapsed);
         if (elapsed >= MAX_VOICE_DURATION_MS) {
-          void handleStopAndSendVoice(false);
+          handleStopAndSendVoice(false).catch(() => {});
         }
       }, 250);
     } catch (error) {
@@ -230,15 +235,45 @@ const ChatComposer = ({
         {
           backgroundColor: styles.chatInputContainer?.backgroundColor || colors.card,
           borderTopColor: styles.chatInputContainer?.borderTopColor || colors.border,
-          paddingBottom: spacing.sm + insetsBottom,
+          paddingBottom: spacing.sm,
         },
       ]}
       onLayout={onComposerLayout}
+      onSoftInputProgress={Platform.OS === 'android' ? onSoftInputProgress : undefined}
       onSoftInputHeightChange={onSoftInputHeightChange}
       onSoftInputShown={onSoftInputShown}
       onSoftInputHidden={onSoftInputHidden}
-      enabled
+      onWindowFocusGain={Platform.OS === 'android' ? onWindowFocusGain : undefined}
+      enabled={Platform.OS === 'ios'}
       {...iosAvoidProps}>
+      {replyTarget ? (
+        <View
+          style={[
+            localStyles.replyBar,
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+            },
+          ]}>
+          <View style={[localStyles.replyAccent, {backgroundColor: colors.primary}]} />
+          <View style={localStyles.replyBody}>
+            <Text style={[localStyles.replySender, {color: colors.primary}]} numberOfLines={1}>
+              {replyTarget.senderName || 'Reply'}
+            </Text>
+            <Text style={[localStyles.replyPreview, {color: colors.text.secondary}]} numberOfLines={1}>
+              {replyTarget.previewText || ''}
+            </Text>
+          </View>
+          <GHTouchableOpacity
+            style={localStyles.replyCloseBtn}
+            onPress={() => onCancelReply?.()}
+            hitSlop={{top: 12, bottom: 12, left: 12, right: 12}}
+            accessibilityRole="button"
+            accessibilityLabel="Cancel reply">
+            <Icon name="close" size={20} color={colors.text.secondary} />
+          </GHTouchableOpacity>
+        </View>
+      ) : null}
       {attachMenuVisible && !isRecording && (
         <View style={[localStyles.attachMenu, {backgroundColor: colors.surface, borderColor: colors.border}]}>
           <TouchableOpacity
@@ -463,6 +498,40 @@ const localStyles = StyleSheet.create({
   attachLabel: {
     fontSize: fontSize.sm,
     fontWeight: fontWeight.medium,
+  },
+  replyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 6,
+    paddingHorizontal: spacing.sm,
+    marginBottom: spacing.xs,
+    gap: spacing.sm,
+  },
+  replyAccent: {
+    width: 3,
+    alignSelf: 'stretch',
+    borderRadius: 2,
+  },
+  replyBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  replySender: {
+    fontSize: fontSize.xs,
+    fontWeight: fontWeight.semibold,
+  },
+  replyPreview: {
+    fontSize: fontSize.xs,
+    marginTop: 1,
+  },
+  replyCloseBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });
 

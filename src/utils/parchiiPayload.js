@@ -168,3 +168,29 @@ export const formatParchiiForClipboard = (raw, formatCurrencyFn = null) => {
   lines.push(`Total: ${fmt(payload.totalAmount)}`);
   return `${header}\n${lines.join('\n')}`;
 };
+
+export const getSlipStatusMeta = ({
+  payload = null,
+  isSender = false,
+  hasSourceUser = true,
+} = {}) => {
+  if (payload?.confirmedByReceiver) {
+    return {
+      kind: 'confirmed',
+      label: 'Confirmed',
+      subLabel: '',
+    };
+  }
+  if (!isSender && hasSourceUser) {
+    return {
+      kind: 'confirm_required',
+      label: 'Confirm',
+      subLabel: 'to update your metrics',
+    };
+  }
+  return {
+    kind: 'sender_editable',
+    label: 'Tap to view / edit',
+    subLabel: '',
+  };
+};

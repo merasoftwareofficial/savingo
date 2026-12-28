@@ -26,6 +26,9 @@ const EditAmountModal = ({
   const {colors} = useTheme();
   const insets = useSafeAreaInsets();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
+  if (!visible) {
+    return null;
+  }
   return (
     <AppModal
       visible={visible}

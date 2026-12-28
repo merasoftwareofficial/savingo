@@ -39,7 +39,10 @@ function chatFixture() {
     },
     close() {},
   };
-  const db = load('chatDatabase', {'react-native-quick-sqlite': {open: () => adapter}});
+  const db = load('chatDatabase', {
+    'react-native-quick-sqlite': {open: () => adapter},
+    './mediaStorageService': {deleteLocalMedia: () => {}},
+  });
   db.initChatDatabase();
   db.createConversation('B', {displayName: 'B'}, 'A');
   const message = {
@@ -184,6 +187,9 @@ function ledgerFixture(post, {initial = [], writeError = false} = {}) {
     },
     'react-native': {AppState: {currentState: 'background'}},
     './deliveryTransport': transport,
+    './mediaStorageService': {},
+    './blockedUserService': {isUserBlocked: () => false},
+    '../utils/tokenManager': {getAuthToken: async () => (user ? user.getIdToken() : null)},
   });
   return {
     ledger, storage, queue: () => JSON.parse(storage.get('ledgerSyncQueue:v1')),
@@ -258,12 +264,35 @@ test('transport deadline covers a hanging response body, not only response heade
 
 function messagingFixture(post, {tokenSubject = 'A', nativeOwner = 'A'} = {}) {
   const fixture = chatFixture();
+  const authMock = () => ({
+    currentUser: {
+      uid: 'A',
+      getIdToken: async () => 'token',
+      getIdTokenResult: async () => ({token: 'token', claims: {sub: tokenSubject}}),
+    },
+  });
+  const tm = load('../utils/tokenManager', {
+    '@react-native-firebase/auth': authMock,
+    '@react-native-async-storage/async-storage': {
+      getItem: async () => null,
+      setItem: async () => {},
+      removeItem: async () => {},
+    },
+    '../services/sessionService': {writeCachedSessionUser: async u => u},
+    '../services/startupCoordinator': {clearStartupStateForLogout: async () => {}},
+    '../services/ledgerDetailCache': {clearAllContactDetailCaches: () => {}},
+    '../context/ChatStore': {chatStore: {reset: () => {}}},
+  });
   const service = load('messagingService', {
     '@react-native-firebase/messaging': () => ({}),
-    '@react-native-firebase/auth': () => ({currentUser: {uid: 'A', getIdToken: async () => 'token', getIdTokenResult: async () => ({token: 'token', claims: {sub: tokenSubject}})}}),
+    '@react-native-firebase/auth': authMock,
     '@react-native-async-storage/async-storage': {},
     'react-native': {AppState: {currentState: 'background'}, DeviceEventEmitter: {emit() {}}, Platform: {OS: 'android'}},
     '../context/ChatStore': {chatStore: {emitIncomingMessage() {}}},
+    '../utils/tokenManager': tm,
+    '../utils/parchiiPayload': {},
+    './mediaStorageService': {deleteLocalMedia: () => {}},
+    './blockedUserService': {syncBlockedUsersFromServer: async () => []},
     './chatDatabase': fixture.db,
     './chatComposerHandoff': {isComposerOwnerCurrent: owner => owner === nativeOwner},
     './ledgerDatabase': {}, './chatNotificationV2Service': {}, './chatSystem': {},
@@ -277,11 +306,14 @@ function messagingFixture(post, {tokenSubject = 'A', nativeOwner = 'A'} = {}) {
 
 test('read queued during delivered request is flushed in the same drain', async () => {
   const statuses = [];
-  const {service, db, sqlite} = messagingFixture(async (fixture, url, options) => {
+  const {service, db, sqlite} = messagingFixture(async (fixture, _url, options) => {
     const payload = JSON.parse(options.body);
-    statuses.push(payload.status);
-    if (payload.status === 'delivered') fixture.db.queueDeliveryReceipt('A', 'B', 'incoming', 'read');
-    return {response: {ok: true, status: 200}, body: {success: true}};
+    const items = Array.isArray(payload.receipts) ? payload.receipts : [payload];
+    items.forEach(item => statuses.push(item.status));
+    if (items.some(item => item.status === 'delivered')) {
+      fixture.db.queueDeliveryReceipt('A', 'B', 'incoming', 'read');
+    }
+    return {response: {ok: true, status: 200}, body: {success: true, results: items.map(() => ({ok: true}))}};
   });
   db.queueDeliveryReceipt('A', 'B', 'incoming', 'delivered');
   await service.processPendingReceipts();
@@ -292,13 +324,18 @@ test('read queued during delivered request is flushed in the same drain', async 
 
 test('receipt drain sends all pages, including more than 100 seen messages', async () => {
   let sent = 0;
-  const {service, db, sqlite} = messagingFixture(async () => {
-    sent++;
-    return {response: {ok: true, status: 200}, body: {success: true}};
+  let batches = 0;
+  const {service, db, sqlite} = messagingFixture(async (_fixture, _url, options) => {
+    const payload = JSON.parse(options.body);
+    const items = Array.isArray(payload.receipts) ? payload.receipts : [payload];
+    batches += 1;
+    sent += items.length;
+    return {response: {ok: true, status: 200}, body: {success: true, results: items.map(() => ({ok: true}))}};
   });
   for (let i = 0; i < 150; i++) db.queueDeliveryReceipt('A', 'B', 'incoming' + i, 'read');
   await service.processPendingReceipts();
   assert.equal(sent, 150);
+  assert.equal(batches, 3);
   assert.equal(db.getPendingReceipts('A').length, 0);
   sqlite.close();
 });
@@ -329,8 +366,8 @@ test('actual retry retains accepted-only obligation and completes after pushed r
   sqlite.close();
 });
 
-test('HTTP 404 receipt is retained with backoff rather than acknowledged as success', async () => {
-  const {service, sqlite} = messagingFixture(async () => ({response: {ok: false, status: 404}, body: {success: false}}));
+test('HTTP 503 receipt failure is retained with backoff rather than acknowledged as success', async () => {
+  const {service, sqlite} = messagingFixture(async () => ({response: {ok: false, status: 503}, body: {success: false}}));
   await service.sendDeliveryReceipt('B', 'incoming', 'read');
   const row = sqlite.prepare('SELECT * FROM receipt_queue').get();
   assert.equal(row.status, 'read');
@@ -494,7 +531,11 @@ function historyFixture() {
     const statement = fixture.sqlite.prepare(sql);
     return statement.columns().length ? {rows: {_array: statement.all(...params)}} : statement.run(...params);
   }};
-  const ledger = load('ledgerDatabase', {'react-native-quick-sqlite': {open: () => adapter}});
+  const ledger = load('ledgerDatabase', {
+    'react-native-quick-sqlite': {open: () => adapter},
+    './mediaStorageService': {deleteLocalMedia: () => {}},
+    '../utils/parchiiPayload': {},
+  });
   const updates = load('chatTimelineUpdates');
   const history = load('chatHistoryPage', {'./chatDatabase': fixture.db, './ledgerDatabase': ledger, './chatTimelineUpdates': updates});
   return {...fixture, ledger, updates, history};
@@ -568,16 +609,19 @@ test('captured composer conversation must belong to the current sender/recipient
 });
 
 test('selected unsaved message is cancelled before deletion and cannot be revived by refresh', async () => {
-  const events = [];let buttons;let stateCalls = 0;
+  const events = [];let buttons;
   let visible = [{id: 'msg-unsaved', type: 'message', timestamp: 10, data: {message_id: 'unsaved', sender_id: 'A', message_text: 'keep safe', delivery_status: 'failed', local_only: true}}];
   const handoff = load('chatComposerHandoff', {'react-native': {NativeModules: {ChatComposerStorage: {
     cancelSend: async (id, owner) => {assert.equal(id, 'unsaved');assert.equal(owner, 'A');events.push('cancel');},
   }}}});
   const selection = load('../hooks/useLedgerSelectionMode', {
-    react: {useCallback: fn => fn, useMemo: fn => fn(), useState: () => [stateCalls++ === 0 ? false : {unsaved: true}, () => {}]},
+    react: {useCallback: fn => fn, useMemo: fn => fn(), useState: () => [{type: 'message', ids: {unsaved: true}}, () => {}]},
+    'react-native': {DeviceEventEmitter: {emit() {}}},
     '@react-native-clipboard/clipboard': {},
     '../context/AppAlertBridge': {showAppAlert: (_title, _message, actions) => {buttons = actions;}},
     '../services/chatComposerHandoff': handoff,
+    '../services/messagingService': {deleteMessagesForEveryone: async () => ({})},
+    '../utils/parchiiPayload': {formatParchiiForClipboard: () => ''},
   });
   const {reconcileChatTimeline} = load('chatTimelineUpdates');
   const hook = selection.default({timelineForList: visible, currentUserId: 'A', conversationId: 'A_B',
@@ -587,8 +631,8 @@ test('selected unsaved message is cancelled before deletion and cannot be revive
     getLatestConversationMessage: () => null,updateConversation() {},
     loadUnifiedTimeline: async (_id, options) => {assert.equal(options.force, true);visible = reconcileChatTimeline(visible, []);},
   });
-  hook.handleDeleteSelectedMessages();
-  await buttons.find(button => button.text === 'Delete').onPress();
+  hook.handleDeleteSelected();
+  await buttons.find(button => button.text === 'Delete' || button.text === 'Delete for me').onPress();
   assert.deepEqual(events, ['cancel', 'remove-visible', 'delete']);
   assert.equal(visible.length, 0);
 });

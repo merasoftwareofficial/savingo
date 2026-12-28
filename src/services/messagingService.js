@@ -13,6 +13,7 @@ import {
   deleteTransactionByOriginKey,
   updateLedgerTransactionParchiiData,
   findLedgerTransactionIdBySlip,
+  hasLedgerTransactionByOriginKey,
 } from './ledgerDatabase';
 import {
   parseParchiiPayload,
@@ -21,8 +22,10 @@ import {
 import {
   CHAT_IMAGES_DIR,
   CHAT_VOICE_DIR,
+  ackMediaBlob,
   downloadAndSaveMediaBlob,
   guessMimeTypeFromPath,
+  mediaFileExists,
   uploadMediaBlob,
 } from './mediaStorageService';
 import {
@@ -48,7 +51,11 @@ import {
   recalculateConversationUnreadCount,
   getLatestConversationMessage,
   updateConversation,
+  getConversation,
+  getCachedUser,
+  updateMessageVoiceReceipt,
 } from './chatDatabase';
+import {syncBlockedUsersFromServer} from './blockedUserService';
 import {upsertIncomingChatThreadNotification} from './chatNotificationV2Service';
 import {evaluateIncomingMessage} from './chatSystem';
 import {
@@ -219,6 +226,10 @@ const applyIncomingChatMessage = async ({
   mediaDurationMs = 0,
   mediaSizeBytes = 0,
   transactionRequestData = null,
+  replyToMessageId = null,
+  replyToText = null,
+  replyToSenderId = null,
+  replyToMessageType = null,
   timestamp = Date.now(),
   skipNotification = false,
   data = {},
@@ -250,6 +261,10 @@ const applyIncomingChatMessage = async ({
     mediaDurationMs,
     mediaSizeBytes,
     transactionRequestData,
+    replyToMessageId: replyToMessageId || null,
+    replyToText: replyToText || null,
+    replyToSenderId: replyToSenderId || null,
+    replyToMessageType: replyToMessageType || null,
     timestamp,
     deliveryStatus: 'delivered',
     isRead: policy.markReadNow,
@@ -276,12 +291,15 @@ const applyIncomingChatMessage = async ({
   emitIncomingChatUpdate(normalizedData);
 
   if (!skipNotification && policy.showNotification) {
+    const senderCanonicalRecordId = incomingSenderId
+      ? `app_${String(incomingSenderId).trim()}`
+      : '';
     let resolvedNotificationSenderName = senderName || 'Contact';
-    let resolvedNotificationContactRecordId = String(contactRecordId || '').trim();
+    let resolvedNotificationContactRecordId = senderCanonicalRecordId;
     let resolvedNotificationPhotoURL = '';
     try {
       const resolvedIdentity = await resolveInitialContactIdentity({
-        recordID: String(contactRecordId || '').trim(),
+        recordID: senderCanonicalRecordId,
         userId: incomingSenderId,
         senderName: senderName || 'Contact',
         conversationId: convId,
@@ -300,6 +318,8 @@ const applyIncomingChatMessage = async ({
         resolvedIdentity?.photoURL ||
           resolvedIdentity?.photo_url ||
           resolvedIdentity?.thumbnailPath ||
+          getConversation(convId)?.other_user_photo ||
+          (incomingSenderId ? getCachedUser(incomingSenderId)?.photo_url : '') ||
           '',
       ).trim();
     } catch (resolveIdentityError) {
@@ -332,6 +352,197 @@ const applyIncomingChatMessage = async ({
     policy,
     normalizedData,
   };
+};
+
+// Shared SSOT for FCM, /inbox, and /pending-sync so incoming media always downloads before ack/save.
+const resolveAndStoreIncomingChatMessage = async (
+  data,
+  {
+    receiveStartedAt = Date.now(),
+    skipNotification = false,
+    skipContactUpsert = false,
+  } = {},
+) => {
+  const messageId = String(data?.messageId || data?.message_id || '').trim();
+  const conversationId = String(data?.conversationId || data?.conversation_id || '').trim();
+  const senderId = String(data?.senderId || data?.sender_id || '').trim();
+  const senderName = String(data?.senderName || data?.sender_name || '');
+  const senderPhone = String(data?.senderPhone || data?.sender_phone || '').trim();
+  const payloadContactRecordId = String(
+    data?.contactRecordId || data?.contact_record_id || '',
+  ).trim();
+  const messageText = String(data?.messageText || data?.message_text || '');
+  const messageType = String(data?.messageType || data?.message_type || 'text');
+  const timestamp =
+    Number.parseInt(String(data?.timestamp || Date.now()), 10) || Date.now();
+  const receivingUid = auth().currentUser?.uid;
+
+  if (
+    !messageId ||
+    !conversationId ||
+    !senderId ||
+    !receivingUid ||
+    senderId === receivingUid ||
+    !conversationId.split('_').includes(receivingUid)
+  ) {
+    return {applied: false, reason: 'invalid'};
+  }
+
+  if (inFlightIncomingMessageIds.has(messageId)) {
+    return {applied: false, reason: 'in_flight'};
+  }
+  inFlightIncomingMessageIds.add(messageId);
+
+  const incomingMediaId = String(data?.mediaId || '').trim();
+  const isMediaType = messageType === 'image' || messageType === 'voice';
+  const mediaMimeType = String(
+    data?.mediaMimeType || (messageType === 'voice' ? 'audio/ogg' : 'image/jpeg'),
+  );
+  const mediaFolder = messageType === 'voice' ? CHAT_VOICE_DIR : CHAT_IMAGES_DIR;
+  const mediaPrefix = messageType === 'voice' ? 'voice' : 'chat_img';
+
+  let incomingResult = {applied: false, reason: 'skipped'};
+  const optimisticContactRecordId = String(
+    payloadContactRecordId || `app_${senderId}`,
+  ).trim();
+
+  try {
+    const existingMessage = getMessageById(messageId);
+    if (existingMessage) {
+      if (isMediaType && incomingMediaId) {
+        const hasLocalFile =
+          Boolean(existingMessage.image_uri) &&
+          (await mediaFileExists(existingMessage.image_uri));
+        if (!hasLocalFile) {
+          try {
+            const healedUri = await downloadAndSaveMediaBlob({
+              mediaId: incomingMediaId,
+              mimeType: mediaMimeType,
+              folder: mediaFolder,
+              prefix: mediaPrefix,
+            });
+            if (healedUri) {
+              updateMessage(messageId, {imageUri: healedUri});
+              void ackMediaBlob(incomingMediaId);
+              emitIncomingChatUpdate({
+                type: 'media_hydrated',
+                messageId,
+                conversationId,
+              });
+            }
+          } catch (err) {
+            console.warn(
+              '[CHAT_MEDIA] Failed to heal missing incoming media:',
+              err?.message || err,
+            );
+            return {applied: false, reason: 'media_heal_failed'};
+          }
+        } else {
+          void ackMediaBlob(incomingMediaId);
+        }
+      }
+      if (existingMessage.receiver_id === receivingUid) {
+        await sendDeliveryReceipt(
+          senderId,
+          messageId,
+          existingMessage.is_read ? 'read' : 'delivered',
+        );
+      }
+      console.log('Duplicate message skipped (db):', messageId);
+      return {applied: false, reason: 'duplicate'};
+    }
+
+    let resolvedIncomingImageUri = data?.imageUri || data?.image_uri || null;
+    if (isMediaType && incomingMediaId) {
+      try {
+        resolvedIncomingImageUri = await downloadAndSaveMediaBlob({
+          mediaId: incomingMediaId,
+          mimeType: mediaMimeType,
+          folder: mediaFolder,
+          prefix: mediaPrefix,
+        });
+      } catch (err) {
+        console.warn(
+          '[CHAT_MEDIA] Failed to download incoming media, deferring delivery ack:',
+          err?.message || err,
+        );
+        return {applied: false, reason: 'media_download_failed'};
+      }
+    }
+
+    incomingResult = await applyIncomingChatMessage({
+      conversationId,
+      senderId,
+      senderName,
+      senderPhone,
+      contactRecordId: optimisticContactRecordId,
+      messageId,
+      messageText,
+      messageType,
+      imageUri: resolvedIncomingImageUri,
+      mediaDurationMs: Number(data?.mediaDurationMs || 0),
+      mediaSizeBytes: Number(data?.mediaSizeBytes || 0),
+      transactionRequestData:
+        data?.transactionRequestData || data?.transaction_request_data || null,
+      replyToMessageId:
+        String(data?.replyToMessageId || data?.reply_to_message_id || '').trim() || null,
+      replyToText:
+        String(data?.replyToText || data?.reply_to_text || '').trim() || null,
+      replyToSenderId:
+        String(data?.replyToSenderId || data?.reply_to_sender_id || '').trim() || null,
+      replyToMessageType:
+        String(data?.replyToMessageType || data?.reply_to_message_type || '').trim() || null,
+      timestamp,
+      skipNotification,
+      data,
+    });
+
+    logChatLatency('HANDLE_COMPLETE', {
+      messageId,
+      conversationId,
+      senderId,
+      totalHandleMs: Date.now() - receiveStartedAt,
+      endToEndMs: Math.max(0, Date.now() - timestamp),
+    });
+
+    if (incomingResult?.applied) {
+      if (isMediaType && incomingMediaId) {
+        void ackMediaBlob(incomingMediaId);
+      }
+      markIncomingMessageProcessed(messageId);
+      DeviceEventEmitter.emit('ledger:chatActivity', {
+        contactRecordId: optimisticContactRecordId,
+        userId: senderId,
+        timestamp,
+      });
+    }
+  } finally {
+    inFlightIncomingMessageIds.delete(messageId);
+  }
+
+  if (incomingResult?.applied && !skipContactUpsert) {
+    void (async () => {
+      try {
+        const upsertedContact = await upsertLedgerContactByUser(
+          senderId,
+          senderName || 'Contact',
+          {
+            autoAdded: true,
+            silent: true,
+            senderPhone,
+            phoneCandidates: [senderPhone],
+          },
+        );
+        if (upsertedContact?.changed && upsertedContact?.contact) {
+          DeviceEventEmitter.emit('ledger:addContact', upsertedContact.contact);
+        }
+      } catch (upsertError) {
+        console.error('Failed to finish incoming contact upsert:', upsertError);
+      }
+    })();
+  }
+
+  return incomingResult;
 };
 
 /**
@@ -644,9 +855,19 @@ const transmitQueuedMessage = async (messageId, receiverId, payload, ownerUid) =
     removeMessageFromQueue(messageId);
     throw buildReceiverUnavailableError('Receiver unavailable', {responseData: body, receiverId});
   }
+  if (response.status === 403 || normalizeBackendCode(body?.code) === 'USER_BLOCKED') {
+    updateMessageStatus(messageId, 'failed');
+    removeMessageFromQueue(messageId);
+    const err = new Error(body?.message || 'Messaging unavailable because contact is blocked');
+    err.status = 403;
+    err.code = 'USER_BLOCKED';
+    throw err;
+  }
   const status = String(body?.status || '').toLowerCase();
   if (!response.ok || body?.success !== true || !['accepted', 'pushed', 'delivered', 'read'].includes(status)) {
-    throw new Error(body?.message || body?.error || `Delivery response ${response.status}`);
+    const err = new Error(body?.message || body?.error || `Delivery response ${response.status}`);
+    err.status = response.status;
+    throw err;
   }
   // The current backend has no persistent delivery worker. Keep an accepted-only
   // message locally until push succeeds; do not trust its queued flag as handoff.
@@ -703,7 +924,7 @@ export const sendMessageToUser = async (receiverId, messageData) => {
     try {
       await transmitQueuedMessage(messageId, receiverId, payload, ownerUid);
     } catch (error) {
-      if (error?.code === 'RECEIVER_UNAVAILABLE') throw error;
+      if (error?.code === 'RECEIVER_UNAVAILABLE' || error?.code === 'USER_BLOCKED') throw error;
       updateMessageStatus(messageId, 'queued');
     }
     return messageId;
@@ -903,34 +1124,21 @@ export const syncPendingMessagesForConversation = async ({
       if (!messageId) {
         continue;
       }
-      const senderId = String(message?.senderId || '').trim();
-      const messageText = String(message?.messageText || '');
-      const timestamp = Number.parseInt(String(message?.timestamp || Date.now()), 10) || Date.now();
 
-      const result = await applyIncomingChatMessage({
-        conversationId: convId,
-        senderId,
-        senderName: String(message?.senderName || ''),
-        messageId,
-        messageText,
-        messageType: String(message?.messageType || 'text'),
-        mediaId: String(message?.mediaId || '').trim(),
-        mediaMimeType: String(message?.mediaMimeType || '').trim(),
-        mediaDurationMs: Number(message?.mediaDurationMs) || 0,
-        mediaSizeBytes: Number(message?.mediaSizeBytes) || 0,
-        timestamp,
-        skipNotification: true,
-      });
-      if (!result?.applied) {
-        continue;
+      const result = await resolveAndStoreIncomingChatMessage(
+        {
+          ...message,
+          conversationId: convId,
+          messageId,
+        },
+        {
+          skipNotification: true,
+          skipContactUpsert: true,
+        },
+      );
+      if (result?.applied) {
+        synced += 1;
       }
-
-      DeviceEventEmitter.emit('ledger:chatActivity', {
-        contactRecordId: '',
-        userId: senderId,
-        timestamp,
-      });
-      synced += 1;
     }
 
     return {synced};
@@ -1685,17 +1893,31 @@ const handleLedgerEvent = async data => {
         console.warn('[LEDGER_SYNC] Failed to download ledger bill image:', err?.message || err);
       }
     }
-    createLedgerTransaction(contactRecordId, amount, mirroredType, String(data?.note || ''), {
-      sourceUserId: originSourceUserId,
-      sourceOriginKey: effectiveSourceOriginKey,
-      transactionDate: incomingTimestamp,
-      createdAt: createdAtTimestamp,
-      allowUpsertByOrigin: true,
-      syncTag: isManualSingleSync ? 'synced' : null,
-      editHistory: incomingEditHistory,
-      imageUri: incomingLedgerImageUri,
-      parchiiData: String(data?.parchiiData || data?.parchii_data || '').trim(),
-    });
+    const incomingParchiiData = String(data?.parchiiData || data?.parchii_data || '').trim();
+    const parsedIncomingSlip = incomingParchiiData ? parseParchiiPayload(incomingParchiiData) : null;
+    const isUnapprovedIncomingSlip =
+      !isSelfMirrorEvent && Boolean(parsedIncomingSlip) && !parsedIncomingSlip.confirmedByReceiver;
+    const hasExistingApprovedRow = isUnapprovedIncomingSlip
+      ? hasLedgerTransactionByOriginKey(effectiveSourceOriginKey)
+      : false;
+    // Unapproved Slips stay in Chat only until Receiver taps Confirm Slip (no premature ledger entry).
+    if (!isUnapprovedIncomingSlip || hasExistingApprovedRow) {
+      createLedgerTransaction(contactRecordId, amount, mirroredType, String(data?.note || ''), {
+        sourceUserId: originSourceUserId,
+        sourceOriginKey: effectiveSourceOriginKey,
+        transactionDate: incomingTimestamp,
+        createdAt: createdAtTimestamp,
+        allowUpsertByOrigin: true,
+        syncTag: isManualSingleSync ? 'synced' : null,
+        isApproved: 1,
+        editHistory: incomingEditHistory,
+        imageUri: incomingLedgerImageUri,
+        parchiiData: incomingParchiiData,
+      });
+      if (incomingLedgerMediaId && incomingLedgerImageUri) {
+        void ackMediaBlob(incomingLedgerMediaId);
+      }
+    }
   }
   if (!isOldEntriesSync) {
     await markLedgerEventProcessed(idempotencyKey);
@@ -1729,6 +1951,55 @@ export const handleIncomingMessage = async (remoteMessage) => {
 
     if (data.type === 'ledger_event') {
       await handleLedgerEvent(data);
+      return;
+    }
+
+    if (data.type === 'chat_edit') {
+      const conversationId = String(data?.conversationId || data?.conversation_id || '').trim();
+      const senderId = String(data?.senderId || data?.sender_id || '').trim();
+      const targetMessageId = String(data?.targetMessageId || data?.target_message_id || '').trim();
+      const nextText = String(data?.messageText || data?.message_text || '').trim();
+      const eventId = String(data?.eventId || data?.event_id || '').trim();
+      const receivingUid = auth().currentUser?.uid;
+      if (
+        !conversationId ||
+        !senderId ||
+        !targetMessageId ||
+        !nextText ||
+        !receivingUid ||
+        senderId === receivingUid ||
+        !conversationId.split('_').includes(receivingUid)
+      ) {
+        return;
+      }
+      ensureChatDatabaseInitialized();
+      const targetMessage = getMessageById(targetMessageId);
+      if (
+        targetMessage &&
+        targetMessage.conversation_id === conversationId &&
+        targetMessage.sender_id === senderId
+      ) {
+        updateMessage(targetMessageId, {messageText: nextText});
+        const latestMessage = getLatestConversationMessage(conversationId);
+        if (latestMessage?.message_id === targetMessageId) {
+          updateConversation(conversationId, {
+            lastMessageText: nextText,
+            lastMessageTimestamp: latestMessage.timestamp,
+          });
+        }
+        emitIncomingChatUpdate({
+          type: 'chat_edit',
+          messageId: targetMessageId,
+          conversationId,
+        });
+        DeviceEventEmitter.emit('ledger:updated', {
+          conversationId,
+          reason: 'chat_edit',
+        });
+      }
+      if (eventId) {
+        void sendDeliveryReceipt(senderId, eventId, 'delivered');
+      }
       return;
     }
 
@@ -1920,12 +2191,7 @@ export const handleIncomingMessage = async (remoteMessage) => {
       const conversationId = String(data?.conversationId || data?.conversation_id || '');
       const senderId = String(data?.senderId || data?.sender_id || '');
       const senderName = String(data?.senderName || data?.sender_name || '');
-      const senderPhone = String(data?.senderPhone || data?.sender_phone || '').trim();
-      const payloadContactRecordId = String(
-        data?.contactRecordId || data?.contact_record_id || ''
-      ).trim();
       const messageText = String(data?.messageText || data?.message_text || '');
-      const messageType = String(data?.messageType || data?.message_type || 'text');
       const timestamp = Number.parseInt(
         String(data?.timestamp || remoteMessage?.sentTime || Date.now()),
         10,
@@ -1957,110 +2223,47 @@ export const handleIncomingMessage = async (remoteMessage) => {
         ),
       });
 
-      if (inFlightIncomingMessageIds.has(messageId)) {
-        return;
-      }
-      inFlightIncomingMessageIds.add(messageId);
-      try {
-      const existingMessage = getMessageById(messageId);
-      if (existingMessage) {
-        if (existingMessage.receiver_id === auth().currentUser?.uid) {
-          await sendDeliveryReceipt(senderId, messageId, existingMessage.is_read ? 'read' : 'delivered');
-        }
-        console.log('Duplicate message skipped (db):', messageId);
-        return;
-      }
-
-      const optimisticContactRecordId = String(
-        payloadContactRecordId || `app_${senderId}`
-      ).trim();
-      let resolvedIncomingImageUri = data.imageUri || data.image_uri || null;
-      const incomingMediaId = String(data?.mediaId || '').trim();
-      if ((messageType === 'image' || messageType === 'voice') && incomingMediaId) {
-        try {
-          resolvedIncomingImageUri = await downloadAndSaveMediaBlob({
-            mediaId: incomingMediaId,
-            mimeType: String(
-              data?.mediaMimeType || (messageType === 'voice' ? 'audio/ogg' : 'image/jpeg'),
-            ),
-            folder: messageType === 'voice' ? CHAT_VOICE_DIR : CHAT_IMAGES_DIR,
-            prefix: messageType === 'voice' ? 'voice' : 'chat_img',
-          });
-        } catch (err) {
-          console.warn('[CHAT_MEDIA] Failed to download incoming media, deferring delivery ack:', err?.message || err);
-          return;
-        }
-      }
-      const incomingResult = await applyIncomingChatMessage({
-        conversationId,
-        senderId,
-        senderName,
-        senderPhone,
-        contactRecordId: optimisticContactRecordId,
-        messageId,
-        messageText,
-        messageType,
-        imageUri: resolvedIncomingImageUri,
-        mediaDurationMs: Number(data?.mediaDurationMs || 0),
-        mediaSizeBytes: Number(data?.mediaSizeBytes || 0),
-        transactionRequestData: data.transactionRequestData || data.transaction_request_data || null,
-        timestamp,
-        data,
-      });
-      logChatLatency('HANDLE_COMPLETE', {
-        messageId,
-        conversationId,
-        senderId,
-        totalHandleMs: Date.now() - receiveStartedAt,
-        endToEndMs: Math.max(0, Date.now() - timestamp),
-      });
-      if (incomingResult?.applied) {
-        markIncomingMessageProcessed(messageId);
-        DeviceEventEmitter.emit('ledger:chatActivity', {
-          contactRecordId: optimisticContactRecordId,
-          userId: senderId,
+      await resolveAndStoreIncomingChatMessage(
+        {
+          ...data,
+          messageId,
+          conversationId,
+          senderId,
+          senderName,
+          messageText,
           timestamp,
-        });
-      }
-      } finally {
-        inFlightIncomingMessageIds.delete(messageId);
-      }
-
-      void (async () => {
-        try {
-          const upsertedContact = await upsertLedgerContactByUser(
-            senderId,
-            senderName || 'Contact',
-            {
-              autoAdded: true,
-              silent: true,
-              senderPhone,
-              phoneCandidates: [senderPhone],
-            }
-          );
-          if (upsertedContact?.changed && upsertedContact?.contact) {
-            DeviceEventEmitter.emit('ledger:addContact', upsertedContact.contact);
-          }
-        } catch (upsertError) {
-          console.error('Failed to finish incoming contact upsert:', upsertError);
-        }
-      })();
+        },
+        {
+          receiveStartedAt,
+          skipNotification: false,
+          skipContactUpsert: false,
+        },
+      );
     }
 
     if (data.type === 'delivery_receipt') {
       const ownedMessage = getMessageById(data.messageId);
       if (!ownedMessage || ownedMessage.sender_id !== auth().currentUser?.uid) return;
+      const playStartedAt = Number(data?.playStartedAt || 0) || 0;
+      const playCompletedAt = Number(data?.playCompletedAt || 0) || 0;
       console.log('📦 [RECEIPT] Delivery receipt received:', {
         messageId: data.messageId,
         status: data.status,
+        playStartedAt,
+        playCompletedAt,
       });
-      // Update message delivery status
+      // Update message delivery status and any voice play receipt timestamps
       await updateMessageStatus(data.messageId, data.status);
+      if (playStartedAt > 0 || playCompletedAt > 0) {
+        updateMessageVoiceReceipt(data.messageId, {playStartedAt, playCompletedAt});
+      }
       console.log('✅ [RECEIPT] Message status updated to:', data.status);
       emitIncomingChatUpdate({
         type: 'delivery_receipt',
         messageId: data.messageId,
         status: data.status,
+        playStartedAt,
+        playCompletedAt,
         conversationId: data.conversationId || '',
       });
     }
@@ -2124,11 +2327,22 @@ export const recoverDeliveryInbox = async ({force = false} = {}) => {
         const local = getMessageById(receipt.messageId);
         if (!local || local.sender_id !== uid) continue;
         const status = ['read', 'delivered'].includes(receipt.status) ? receipt.status : 'sent';
+        const playStartedAt = Number(receipt.playStartedAt || 0) || 0;
+        const playCompletedAt = Number(receipt.playCompletedAt || 0) || 0;
         updateMessageStatus(receipt.messageId, status);
-        if (local.delivery_status !== status) emitIncomingChatUpdate({
-          type: 'message_status_update', messageId: receipt.messageId,
-          conversationId: local.conversation_id, status,
-        });
+        const voiceChanged =
+          (playStartedAt > 0 || playCompletedAt > 0) &&
+          updateMessageVoiceReceipt(receipt.messageId, {playStartedAt, playCompletedAt});
+        if (local.delivery_status !== status || voiceChanged) {
+          emitIncomingChatUpdate({
+            type: 'message_status_update',
+            messageId: receipt.messageId,
+            conversationId: local.conversation_id,
+            status,
+            playStartedAt,
+            playCompletedAt,
+          });
+        }
       }
       afterId = rows[rows.length - 1].id;
     }
@@ -2152,7 +2366,12 @@ const processSingleReceiptsLegacy = async (receipts, ownerUid) => {
       const {response, body} = await deliveryFetch(`${API_URL}/messages/delivery-receipt`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
-        body: JSON.stringify({senderId: receipt.sender_id, messageId: receipt.message_id, status: receipt.status}),
+        body: JSON.stringify({
+          senderId: receipt.sender_id,
+          messageId: receipt.message_id,
+          status: receipt.status,
+          ...(Number(receipt.event_at) > 0 ? {eventAt: Number(receipt.event_at)} : {}),
+        }),
       });
       if (!response.ok || body?.success !== true) {
         if (response.status === 400 || response.status === 404) {
@@ -2192,7 +2411,11 @@ export const processPendingReceipts = async () => {
             method: 'POST',
             headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
             body: JSON.stringify({
-              receipts: chunk.map(item => ({messageId: item.message_id, status: item.status})),
+              receipts: chunk.map(item => ({
+                messageId: item.message_id,
+                status: item.status,
+                ...(Number(item.event_at) > 0 ? {eventAt: Number(item.event_at)} : {}),
+              })),
             }),
           });
           if (response.status === 404 && !Array.isArray(body?.results)) {
@@ -2227,12 +2450,17 @@ export const processPendingReceipts = async () => {
   }
 };
 
-export const sendDeliveryReceipt = async (senderId, messageId, status) => {
+export const sendDeliveryReceipt = async (
+  senderId,
+  messageId,
+  status,
+  eventAt = Date.now(),
+) => {
   const ownerUid = auth().currentUser?.uid;
   if (!ownerUid) throw new Error('User not authenticated');
   ensureChatDatabaseInitialized();
   // Persist synchronously before yielding, including headless FCM execution.
-  queueDeliveryReceipt(ownerUid, senderId, messageId, status);
+  queueDeliveryReceipt(ownerUid, senderId, messageId, status, eventAt);
   await processPendingReceipts();
 };
 
@@ -2277,10 +2505,11 @@ export const processPendingMessages = async () => {
         const sent = await transmitQueuedMessage(item.message_id, item.receiver_id, payload, ownerUid);
         if (!sent) incrementRetryCount(item.queue_id, {delayMs: deliveryRetryDelay(item.retry_count)});
       } catch (error) {
-        if (error?.code !== 'RECEIVER_UNAVAILABLE') {
+        if (error?.code !== 'RECEIVER_UNAVAILABLE' && error?.code !== 'USER_BLOCKED') {
           const status = Number(error?.status || 0);
           const isPermanent =
             status === 400 ||
+            status === 403 ||
             status === 404 ||
             String(error?.message || '').includes('Local media file missing');
           if (isPermanent || Number(item.retry_count || 0) + 1 >= MAX_OUTBOX_RETRIES) {
@@ -2395,6 +2624,9 @@ export const initMessagingService = async () => {
     setupAppStateTokenListener();
     setupNetworkListener();
     void recoverDeliveryInbox().catch(error => console.error('Inbox recovery failed:', error));
+    void syncBlockedUsersFromServer().catch(error =>
+      console.warn('Blocked user sync skipped:', error?.message || error),
+    );
 
     // Request/sync token with retry + self-heal path.
     const fcmToken = await ensureValidFcmToken({ reason: 'init', forceRotateIfNeeded: true });
@@ -2409,6 +2641,44 @@ export const initMessagingService = async () => {
   } catch (error) {
     console.error('❌ Error initializing messaging service:', error);
   }
+};
+
+export const sendMessageEdit = async ({
+  conversationId,
+  receiverId,
+  targetMessageId,
+  messageText,
+}) => {
+  const uid = auth().currentUser?.uid;
+  const cleanTargetId = String(targetMessageId || '').trim();
+  const cleanText = String(messageText || '').trim();
+  if (!uid || !conversationId || !receiverId || !cleanTargetId || !cleanText) {
+    throw new Error('Invalid message edit parameters');
+  }
+  const token = await getAuthToken();
+  if (!token || auth().currentUser?.uid !== uid) {
+    throw new Error('Authentication required');
+  }
+  const {response, body} = await deliveryFetch(`${API_URL}/messages/edit`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      conversationId: String(conversationId),
+      receiverId: String(receiverId),
+      targetMessageId: cleanTargetId,
+      messageText: cleanText,
+    }),
+  });
+  if (!response.ok || body?.success !== true) {
+    const err = new Error(body?.message || `Edit message failed (${response.status})`);
+    err.status = response.status;
+    err.code = body?.code;
+    throw err;
+  }
+  return body;
 };
 
 export const deleteMessagesForEveryone = async ({conversationId, receiverId, messageIds}) => {
@@ -2518,7 +2788,7 @@ export const processPendingParchiiActions = async () => {
         result: true,
       }));
     } catch (error) {
-      if (error?.status === 400 || error?.status === 404) {
+      if (error?.status === 400 || error?.status === 403 || error?.status === 404) {
         await mutateParchiiActionQueue(curr => ({
           next: curr.filter(entry => entry.eventId !== item.eventId),
           result: false,
@@ -2566,7 +2836,7 @@ export const sendParchiiAction = async ({
     }));
     return result;
   } catch (error) {
-    if (error?.status === 400 || error?.status === 404) {
+    if (error?.status === 400 || error?.status === 403 || error?.status === 404) {
       await mutateParchiiActionQueue(curr => ({
         next: curr.filter(entry => entry.eventId !== item.eventId),
         result: false,
@@ -2582,6 +2852,7 @@ export default {
   sendMessageToUser,
   handleIncomingMessage,
   sendDeliveryReceipt,
+  sendMessageEdit,
   deleteMessagesForEveryone,
   setupFCMListeners,
   subscribeToIncomingMessages,

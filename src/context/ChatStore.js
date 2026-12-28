@@ -1,5 +1,4 @@
 import React, {createContext, useContext, useEffect, useState} from 'react';
-import {invalidateContactTimelineByConversationId} from '../services/ledgerDetailCache';
 
 const initialState = {
   version: 0,
@@ -25,7 +24,6 @@ export const chatStore = {
   },
   emitIncomingMessage: (data) => {
     const conversationId = data?.conversationId || '';
-    invalidateContactTimelineByConversationId(conversationId);
     const next = {
       version: state.version + 1,
       conversationVersion: {

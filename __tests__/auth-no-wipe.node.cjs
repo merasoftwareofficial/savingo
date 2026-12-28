@@ -48,6 +48,8 @@ function loadTokenManager({currentUser, stored = {}}) {
     '@react-native-async-storage/async-storage': {__esModule: true, default: AsyncStorage},
     '../services/sessionService': {writeCachedSessionUser: async user => user},
     '../services/startupCoordinator': {clearStartupStateForLogout: async () => {}},
+    '../services/ledgerDetailCache': {clearAllContactDetailCaches: () => {}},
+    '../context/ChatStore': {chatStore: {reset: () => {}}},
   });
   return {tm, store};
 }

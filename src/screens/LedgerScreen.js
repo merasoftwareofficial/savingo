@@ -47,6 +47,7 @@ import {
   clearContactScrollAnchor,
   invalidateContactDetailCache,
   invalidateContactIdentityCache,
+  warmDeviceContactsPhoneCache,
 } from '../services/ledgerDetailCache';
 import {ensureLedgerFeatureDatabasesReady} from '../services/dbLifecycleManager';
 import TapEffect from '../components/ui/TapEffect';
@@ -353,7 +354,11 @@ const LedgerScreen = ({navigation}) => {
 
   useEffect(() => {
     logLedgerPerf('screen-mounted');
+    const warmTask = InteractionManager.runAfterInteractions(() => {
+      warmDeviceContactsPhoneCache();
+    });
     return () => {
+      warmTask.cancel();
       logLedgerPerf('screen-unmounted', {
         aliveMs: Math.max(0, perfNow() - screenMountedAtRef.current),
       });

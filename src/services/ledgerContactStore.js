@@ -26,7 +26,7 @@ import {
 } from './ledgerDatabase';
 import {getConversations, getLatestMessagePerUser} from './chatDatabase';
 import {ensureLedgerFeatureDatabasesReady} from './dbLifecycleManager';
-import {normalizeRecordId} from './ledgerDomain/ledgerDomainNormalizer';
+import {deriveCanonicalRecordId as normalizeRecordId} from './ledgerChatIdentityService';
 
 const normalizePhoneForLookup = value => {
   const digits = String(value || '').replace(/\D/g, '');
@@ -405,7 +405,7 @@ export const selfHealLedgerContactsSync = ({force = false} = {}) => {
         userIdOf(row.data) ||
         text(row.userId) ||
         (String(row.recordId).startsWith('app_') ? String(row.recordId).slice(4) : '');
-      if (uid && chatUserIds.has(uid)) {
+      if (uid || chatUserIds.has(uid)) {
         return;
       }
       deleteLedgerContactRow(row.recordId);

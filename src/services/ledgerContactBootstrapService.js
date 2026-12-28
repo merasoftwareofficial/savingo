@@ -149,13 +149,29 @@ const buildCanonicalOutput = ({
       '',
   );
 
+  const joinUniqueNameParts = (given, family) => {
+    const g = normalizeText(given);
+    const f = normalizeText(family);
+    if (!g) {
+      return f;
+    }
+    if (!f) {
+      return g;
+    }
+    if (g.toLowerCase().endsWith(f.toLowerCase())) {
+      return g;
+    }
+    return `${g} ${f}`;
+  };
+
+  const ledgerContactDisplayName = resolveLedgerChatDisplayName(matchedContact?.displayName);
   const deviceContactName = resolveLedgerChatDisplayName(
     matchedContact?.savedName,
-    [matchedContact?.givenName, matchedContact?.familyName].filter(Boolean).join(' ').trim(),
+    ledgerContactDisplayName,
+    joinUniqueNameParts(matchedContact?.givenName, matchedContact?.familyName),
     contactHint?.savedName,
-    [contactHint?.givenName, contactHint?.familyName].filter(Boolean).join(' ').trim(),
+    joinUniqueNameParts(contactHint?.givenName, contactHint?.familyName),
   );
-  const ledgerContactDisplayName = resolveLedgerChatDisplayName(matchedContact?.displayName);
   const cacheDisplayName = resolveLedgerChatDisplayName(chatCacheIdentity?.displayName);
   const payloadDisplayName = resolveLedgerChatDisplayName(contactHint?.displayName, senderName);
   const displayName = resolveLedgerChatDisplayName(

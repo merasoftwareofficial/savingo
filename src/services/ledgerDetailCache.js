@@ -1,17 +1,101 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {DeviceEventEmitter} from 'react-native';
 import {subscribeToBackupRestored} from './backupRestoreEvents';
+
+const DEVICE_CONTACTS_CACHE_KEY = 'ledgerDeviceContacts';
+let cachedDevicePhoneByDigits = null;
+let deviceContactsWarmInFlight = null;
+
+const normalizePhoneDigits = phone => {
+  if (!phone) return '';
+  const digits = String(phone).replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+const indexDeviceContactsPhones = list => {
+  const map = new Map();
+  if (!Array.isArray(list)) {
+    return map;
+  }
+  for (let i = 0; i < list.length; i += 1) {
+    const dc = list[i];
+    const numbers = [
+      String(dc?.phoneComputed || '').trim(),
+      ...(Array.isArray(dc?.phoneNumbers)
+        ? dc.phoneNumbers.map(item => String(item?.number || '').trim())
+        : []),
+    ].filter(Boolean);
+    for (let j = 0; j < numbers.length; j += 1) {
+      const normalized = normalizePhoneDigits(numbers[j]);
+      if (normalized && !map.has(normalized)) {
+        map.set(normalized, numbers[j]);
+      }
+    }
+  }
+  return map;
+};
+
+export const isDeviceContactsPhoneCacheReady = () =>
+  cachedDevicePhoneByDigits instanceof Map;
+
+export const warmDeviceContactsPhoneCache = () => {
+  if (cachedDevicePhoneByDigits instanceof Map) {
+    return Promise.resolve(cachedDevicePhoneByDigits);
+  }
+  if (deviceContactsWarmInFlight) {
+    return deviceContactsWarmInFlight;
+  }
+  deviceContactsWarmInFlight = AsyncStorage.getItem(DEVICE_CONTACTS_CACHE_KEY)
+    .then(raw => {
+      const parsed = raw ? JSON.parse(raw) : [];
+      cachedDevicePhoneByDigits = indexDeviceContactsPhones(parsed);
+      return cachedDevicePhoneByDigits;
+    })
+    .catch(() => {
+      cachedDevicePhoneByDigits = new Map();
+      return cachedDevicePhoneByDigits;
+    })
+    .finally(() => {
+      deviceContactsWarmInFlight = null;
+    });
+  return deviceContactsWarmInFlight;
+};
+
+export const resolveHeaderPhoneSync = contactObj => {
+  const contactPhones = [
+    ...(Array.isArray(contactObj?.phoneNumbers)
+      ? contactObj.phoneNumbers.map(item => String(item?.number || '').trim()).filter(Boolean)
+      : []),
+    String(contactObj?.phoneComputed || '').trim(),
+  ].filter(Boolean);
+  if (!contactPhones.length) {
+    return '';
+  }
+  const recordId = String(contactObj?.recordID || '').trim();
+  if (recordId && !recordId.startsWith('app_')) {
+    return contactPhones[0];
+  }
+  if (!(cachedDevicePhoneByDigits instanceof Map) || cachedDevicePhoneByDigits.size === 0) {
+    return '';
+  }
+  for (let i = 0; i < contactPhones.length; i += 1) {
+    const normalized = normalizePhoneDigits(contactPhones[i]);
+    if (normalized && cachedDevicePhoneByDigits.has(normalized)) {
+      return cachedDevicePhoneByDigits.get(normalized) || '';
+    }
+  }
+  return '';
+};
 
 export const CONTACT_CACHE_TTL_MS = 20000;
 const CONTACT_IDENTITY_CACHE_TTL_MS = Number.POSITIVE_INFINITY;
 const CONTACT_BASE_CACHE_MAX_ENTRIES = 15;
-const CONTACT_TIMELINE_CACHE_MAX_ENTRIES = 8;
 const CONTACT_IDENTITY_CACHE_MAX_ENTRIES = 15;
 const CONTACT_SCROLL_ANCHOR_MAX_ENTRIES = 15;
 const CONTACT_SCROLL_ANCHOR_TTL_MS = 30 * 60 * 1000;
-const CONTACT_TIMELINE_CACHE_MAX_ITEMS = 80;
 
 const CONTACT_BASE_CACHE = new Map();
-const CONTACT_TIMELINE_CACHE = new Map();
 const CONTACT_IDENTITY_CACHE = new Map();
 const CONTACT_SCROLL_ANCHOR_CACHE = new Map();
 
@@ -85,44 +169,27 @@ export const readContactBaseCache = contactRecordId =>
     maxAgeMs: CONTACT_CACHE_TTL_MS,
   });
 
-export const writeContactBaseCache = (contactRecordId, transactions, balance) => {
+export const writeContactBaseCache = (
+  contactRecordId,
+  balance,
+  balanceAfterById = {},
+) => {
   writeBoundedContactCache(
     CONTACT_BASE_CACHE,
     contactRecordId,
     {
-      transactions: Array.isArray(transactions) ? transactions : [],
       balance: balance || {
         netBalance: 0,
         totalPaid: 0,
         totalGet: 0,
         transactionCount: 0,
       },
+      balanceAfterById:
+        balanceAfterById && typeof balanceAfterById === 'object'
+          ? balanceAfterById
+          : {},
     },
     CONTACT_BASE_CACHE_MAX_ENTRIES,
-  );
-};
-
-export const readContactTimelineCache = contactRecordId =>
-  readBoundedContactCache(CONTACT_TIMELINE_CACHE, contactRecordId, {
-    maxAgeMs: CONTACT_CACHE_TTL_MS,
-  });
-
-export const writeContactTimelineCache = (
-  contactRecordId,
-  timeline,
-  conversationId = null,
-) => {
-  const nextTimeline = Array.isArray(timeline)
-    ? timeline.slice(0, CONTACT_TIMELINE_CACHE_MAX_ITEMS)
-    : [];
-  writeBoundedContactCache(
-    CONTACT_TIMELINE_CACHE,
-    contactRecordId,
-    {
-      timeline: nextTimeline,
-      conversationId: String(conversationId || '').trim() || null,
-    },
-    CONTACT_TIMELINE_CACHE_MAX_ENTRIES,
   );
 };
 
@@ -181,18 +248,16 @@ export const clearContactScrollAnchor = contactRecordId => {
 };
 
 /**
- * Invalidate base & timeline caches for a single contact (or all if omitted).
+ * Invalidate base cache for a single contact (or all if omitted).
  * Keeps identity cache intact unless full clear is requested.
  */
 export const invalidateContactDetailCache = contactRecordId => {
   const key = getContactCacheKey(contactRecordId);
   if (!key) {
     CONTACT_BASE_CACHE.clear();
-    CONTACT_TIMELINE_CACHE.clear();
     return;
   }
   CONTACT_BASE_CACHE.delete(key);
-  CONTACT_TIMELINE_CACHE.delete(key);
 };
 
 export const invalidateContactIdentityCache = contactRecordId => {
@@ -205,29 +270,13 @@ export const invalidateContactIdentityCache = contactRecordId => {
 };
 
 /**
- * Invalidate cached timeline entries matching a conversationId when
- * background chat messages/deletes/statuses arrive.
- */
-export const invalidateContactTimelineByConversationId = conversationId => {
-  const cleanConvId = String(conversationId || '').trim();
-  if (!cleanConvId) {
-    return;
-  }
-  Array.from(CONTACT_TIMELINE_CACHE.entries()).forEach(([key, entry]) => {
-    if (String(entry?.conversationId || '').trim() === cleanConvId) {
-      CONTACT_TIMELINE_CACHE.delete(key);
-    }
-  });
-};
-
-/**
- * Clear all contact detail caches (base, timeline, identity) on logout or restore.
+ * Clear all contact detail caches (base, identity, scroll anchor) on logout or restore.
  */
 export const clearAllContactDetailCaches = () => {
   CONTACT_BASE_CACHE.clear();
-  CONTACT_TIMELINE_CACHE.clear();
   CONTACT_IDENTITY_CACHE.clear();
   CONTACT_SCROLL_ANCHOR_CACHE.clear();
+  cachedDevicePhoneByDigits = null;
 };
 
 // Keep caches coherent when ledger mutations or backup restores happen.
